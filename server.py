@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Local-only Shopee sandbox analytics server. Python 3.10+, no dependencies."""
+"""Local-only Shopee analytics server. Python 3.10+, no dependencies."""
+from datetime import datetime, timedelta, timezone
 import os, json, sqlite3, hmac, hashlib, time, secrets, threading, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7,13 +8,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".local"
 DATA.mkdir(exist_ok=True, mode=0o700)
-DB = DATA / "commerce.sqlite3"
+MODE = os.getenv("SHOPEE_ENV", "sandbox").lower()
+if MODE not in ("sandbox", "live"): raise RuntimeError("Invalid SHOPEE_ENV")
+DB = DATA / ("commerce-live.sqlite3" if MODE=="live" else "commerce.sqlite3")
 ORIGIN = "http://127.0.0.1:8766"
 CALLBACK = "https://sascha-gerteis.github.io/aquaverse-shopee-dashboard/callback.html"
-HOST = "https://partner.test-stable.shopeemobile.com"
-AUTH = "https://open.sandbox.test-stable.shopee.com/auth"
+HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://partner.test-stable.shopeemobile.com"
+AUTH = "https://open.shopee.com/auth" if MODE=="live" else "https://open.sandbox.test-stable.shopee.com/auth"
+TH = timezone(timedelta(hours=7))
 LOCK = threading.RLock()
-CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "")}
+CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "0" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "")}
 PENDING = {}
 def db():
     c = sqlite3.connect(DB, timeout=30)
@@ -23,6 +27,7 @@ with db() as c:
     c.executescript("""
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS orders(shop INTEGER, sn TEXT, created INTEGER, updated INTEGER, status TEXT, currency TEXT, total REAL, items TEXT, escrow REAL, fees REAL, PRIMARY KEY(shop,sn));
+    CREATE TABLE IF NOT EXISTS ads_daily(shop INTEGER, campaign TEXT, day TEXT, name TEXT, ad_type TEXT, placement TEXT, metrics TEXT, PRIMARY KEY(shop,campaign,day));
     """)
 try: os.chmod(DB,0o600)
 except OSError: pass
@@ -38,7 +43,7 @@ def token():
 def save_token(v):
     write("token:"+str(CFG["partner_id"]),v)
 def credentials():
-    if not CFG["key"]: raise ValueError("Enter your sandbox Partner Key in Settings first.")
+    if not CFG["key"]: raise ValueError("Enter your Partner ID and Partner Key in Settings first.")
     return CFG["partner_id"], CFG["key"]
 def signed(path, stamp, access="", shop=None):
     pid,key=credentials()
@@ -64,10 +69,10 @@ def call(path, params=None, body=None, shop=False):
         # Never include a signed URL or token in error text.
         raise RuntimeError("Shopee HTTP "+str(e.code)+". Check API permissions, IP whitelist and sandbox configuration.") from None
     except (urllib.error.URLError,TimeoutError,OSError):
-        raise RuntimeError("Could not reach Shopee sandbox. Check internet access and retry.") from None
+        raise RuntimeError("Could not reach Shopee. Check internet access and retry.") from None
     if out.get("error"):
         msg=str(out.get("error",""))[:100]
-        raise RuntimeError("Shopee returned "+msg+". Check the app's permissions, credentials and sandbox status.")
+        raise RuntimeError("Shopee returned "+msg+". Check the app's permissions, credentials and environment.")
     return out
 def update_token(result,shop):
     r=result.get("response",result)
@@ -80,7 +85,7 @@ def update_token(result,shop):
 def ensure_token():
     with LOCK:
         t=token()
-        if not t: raise ValueError("Authorize your sandbox shop first.")
+        if not t: raise ValueError("Authorize your Shopee shop first.")
         if t["expires"] <= time.time()+180:
             pid,_=credentials()
             r=call("/api/v2/auth/access_token/get",body={"partner_id":pid,"shop_id":t["shop_id"],"refresh_token":t["refresh_token"]})
@@ -125,7 +130,7 @@ def sync(days):
     days=int(days)
     if days not in (7,30,90): raise ValueError("Select 7, 30 or 90 days.")
     t=ensure_token(); shop=t["shop_id"]
-    end=int(time.time()); start=end-days*86400; pos=start; seen=set()
+    end=int(time.time()); start=int((datetime.now(TH).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=days-1)).timestamp()); pos=start; seen=set()
     # API permits a maximum 15-day window; 14-day chunks avoid boundary issues.
     while pos<end:
         stop=min(end,pos+14*86400)
@@ -167,15 +172,71 @@ def finance(limit):
             count+=1
         time.sleep(.12)
     return {"updated":count,"attempted":len(rows)}
+def ads_sync(days):
+    days=int(days)
+    if days not in (7,30,90): raise ValueError("Select 7, 30 or 90 days.")
+    shop=ensure_token()["shop_id"]
+    ids=set(); offset=0
+    while True:
+        result=call("/api/v2/ads/get_product_level_campaign_id_list",{"ad_type":"all","offset":offset,"limit":100},shop=True)
+        resp=result.get("response")
+        if isinstance(resp,list):
+            if not resp: break
+            resp=resp[0]
+        if not isinstance(resp,dict) or "campaign_list" not in resp:
+            raise RuntimeError("Unexpected campaign list response. Check Ads API permissions.")
+        batch=resp.get("campaign_list") or []
+        before=len(ids)
+        ids.update(str(c["campaign_id"]) for c in batch if c.get("campaign_id") is not None)
+        if not resp.get("has_next_page"): break
+        if len(ids)==before: raise RuntimeError("Campaign pagination did not advance.")
+        offset+=len(batch)
+    end=datetime.now(TH).date()
+    start=end-timedelta(days=days-1)
+    rows={}
+    pos=start
+    ids=sorted(ids)
+    while pos<=end and ids:
+        stop=min(end,pos+timedelta(days=27))
+        # Daily endpoint requires different start and end dates.
+        request_start=pos if pos<stop else pos-timedelta(days=1)
+        for i in range(0,len(ids),100):
+            r=call("/api/v2/ads/get_product_campaign_daily_performance",
+                {"start_date":request_start.strftime("%d-%m-%Y"),"end_date":stop.strftime("%d-%m-%Y"),"campaign_id_list":",".join(ids[i:i+100])},shop=True)
+            if r.get("warning"): raise RuntimeError("Shopee returned an incomplete ads response. Retry later.")
+            groups=r.get("response")
+            if isinstance(groups,dict): groups=[groups]
+            if not isinstance(groups,list): raise RuntimeError("Unexpected advertising response.")
+            for group in groups:
+                if group.get("region") not in ("TH",None,""): raise RuntimeError("Advertising dashboard currently supports Thailand only.")
+                for c in group.get("campaign_list") or []:
+                    cid=str(c.get("campaign_id",""))
+                    if not cid: continue
+                    for m in c.get("metrics_list") or []:
+                        try: day=datetime.strptime(m.get("date",""),"%d-%m-%Y").date()
+                        except ValueError: raise RuntimeError("Unexpected ads date format.")
+                        if not (start<=day<=end): continue
+                        metrics={k:number(m.get(k)) for k in ("impression","clicks","expense","broad_gmv","broad_order","broad_order_amount","direct_gmv","direct_order")}
+                        rows[(cid,day.isoformat())]=(shop,cid,day.isoformat(),c.get("ad_name") or cid,c.get("ad_type") or "unknown",c.get("campaign_placement") or "unknown",json.dumps(metrics))
+            time.sleep(.12)
+        pos=stop+timedelta(days=1)
+    with db() as c:
+        c.execute("DELETE FROM ads_daily WHERE shop=? AND day>=? AND day<=?",(shop,start.isoformat(),end.isoformat()))
+        c.executemany("INSERT INTO ads_daily VALUES (?,?,?,?,?,?,?)",rows.values())
+    info={"time":int(time.time()),"days":days,"campaigns":len(ids),"rows":len(rows)}
+    write("ads_sync:"+str(shop),info)
+    return info
+
 def status():
     t=token(); shop=t["shop_id"] if t else None
-    return {"mode":"sandbox","partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
-            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK}
+    return {"mode":MODE,"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
+            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
-    if not t: return {"orders":[]}
+    if not t: return {"orders":[],"ads":[]}
     with db() as c: rows=c.execute("SELECT * FROM orders WHERE shop=? ORDER BY created DESC",(t["shop_id"],)).fetchall()
-    return {"orders":[dict(row,items=json.loads(row["items"])) for row in rows]}
+    with db() as c: ads=c.execute("SELECT * FROM ads_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],)).fetchall()
+    return {"orders":[dict(row,items=json.loads(row["items"])) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"])) for row in ads]}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
@@ -207,17 +268,18 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 if p=="/api/config":
                     pid=int(body.get("partner_id",0)); key=str(body.get("key","")).strip()
-                    if pid<=0 or not key.startswith("shpk"): raise ValueError("Enter the Test Partner ID and full Test API Partner Key.")
+                    if pid<=0 or not key: raise ValueError("Enter the Partner ID and full API Partner Key.")
                     CFG.update(partner_id=pid,key=key); PENDING.clear(); result=status()
                 elif p=="/api/auth": result={"url":auth_link()}
                 elif p=="/api/authorize": result=authorize(str(body.get("url","")))
                 elif p=="/api/sync": result=sync(body.get("days",30))
                 elif p=="/api/finance": result=finance(body.get("limit",20))
+                elif p=="/api/ads": result=ads_sync(body.get("days",30))
                 elif p=="/api/disconnect": save_token(None); PENDING.clear(); result=status()
                 else: return self.send(404,{"error":"Not found"})
             self.send(200,result)
         except (ValueError,RuntimeError) as e: self.send(400,{"error":str(e)[:300]})
         except Exception: self.send(500,{"error":"Unexpected local server error. Check the input and try again."})
 if __name__=="__main__":
-    print("Aquaverse Commerce | http://127.0.0.1:8766/ | sandbox only")
+    print("Aquaverse Commerce | http://127.0.0.1:8766/ | "+MODE)
     ThreadingHTTPServer(("127.0.0.1",8766),Handler).serve_forever()
