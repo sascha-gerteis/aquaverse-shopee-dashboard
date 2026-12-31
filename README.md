@@ -1,16 +1,26 @@
-# Aquaverse Shopee Commerce
+# Aquaverse Shopee Commerce V2
 
-Read-only sales analytics for a Shopee Thailand shop. The public GitHub Pages UI uses illustrative demo data; live or sandbox shop data is served only by the local Python backend. No credentials belong in this public repository.
+Read-only analytics for Shopee Thailand: overview, sales, orders, products, advertising, finance, management insights and connection diagnostics. Public GitHub Pages shows clearly labeled fictional sample data. No private data or credentials belong in this public repository.
 
-## Start
+## Quick start (Windows)
 
-1. Install Python 3.10+ and download or clone this repository.
-2. Run `start.bat` on Windows or `python server.py` on macOS/Linux.
-3. Open http://127.0.0.1:8766/ and use Settings to enter your sandbox Partner ID and a freshly generated Test Partner Key. The key is kept in the local server process, never written to GitHub or returned to the browser.
-4. Enable GitHub Pages in Settings > Pages, deploy from `main` / root. Register `https://sascha-gerteis.github.io/` as Test Redirect URL Domain in Shopee Open Platform. Create a Thailand test shop under Console > Test Account (Sandbox v2).
-5. Click Authorize shop. Sign into the Shopee test shop, then return to the dashboard. If the automatic callback is blocked, copy the callback URL into Settings and complete authorization. The auth code expires quickly.
-6. Sync orders and optionally retrieve escrow details. Only authorized sandbox data appears until live app approval and a production integration are completed.
+1. Download the repository ZIP and extract it. Install Python 3.10 or newer.
+2. Run `start.bat` for the sandbox or `start_live.bat` for production. Close the old server before switching environments. Both use http://127.0.0.1:8766/.
+3. Under Settings enter the correct environment's Partner ID and Partner Key. These are retained in the local Python process only. Tokens and records are kept in the local SQLite database under the gitignored .local directory. Rotate any previously exposed key. Sandbox and live databases are separate.
+4. Enable GitHub Pages from main / root, and register https://sascha-gerteis.github.io/ as the correct Test or Live Redirect URL Domain in Shopee Open Platform. Callback: https://sascha-gerteis.github.io/aquaverse-shopee-dashboard/callback.html
+5. Click Authorize shop, sign into the correct Shopee shop, copy the callback URL, and paste it into Settings > Complete authorization. The code is time limited and the state must match.
+6. Use Sync all data for order and product-campaign advertising data. Use Finance > Sync escrow records for completed orders. Permissions, API access and sandbox test records must exist. For production, Shopee must approve the application and issue live credentials, and the real shop must authorize the app. Test credentials cannot fetch live sales.
 
-API: Shopee Open API v2, sandbox only. Backend binds to loopback, uses HMAC-SHA256 signatures, state-checked callback, refresh token rotation, SQLite, 15-day order windows and pagination. Local files and credentials must not be published. Finance coverage is explicitly shown; escrow is not a bank payout report. The dashboard does not request buyer addresses or phone numbers. All order amounts are buyer order totals, not recognized revenue or profit.
+## Data sources
 
-For remote access, deploy a separately authenticated HTTPS backend with persistent storage and secrets management. GitHub Pages alone cannot safely execute the API or protect private sales data.
+- Connected shop: API data; no silent substitution of sample data.
+- Sample data: clearly marked fictional data; useful for reviewing the interface.
+- Imported reports: in Settings, download the normalized UTF-8 CSV templates and map Seller Centre exports. Sales requires one row per order item with repeated identical order total per order; advertising requires one row per campaign per date. Use THB, YYYY-MM-DD dates, and explicit campaign types (e.g., GMV Max Auto Bidding, GMV Max Custom ROAS). Imports remain in local browser memory for that session. This is not an automatic raw Excel export parser.
+
+## Advertising
+
+Uses the documented product-level campaign ID list and daily performance API. Sync windows are chunked, campaign IDs paginated, and daily rows deduplicated. ROAS is summed GMV / summed spend; CTR is clicks / impressions; CPC is spend / clicks; cost per order is spend / broad attributed orders. Broad and direct attribution remain separate. A campaign with at least ฿500 spend and 5 orders qualifies for the highlighted ranking (a configurable design threshold in index.html). API auto/manual and placement fields are displayed as returned; combined placements are not inferred to be Search or Discovery. Exact GMV Max subtype, Shop GMV Max, CPAS, shop-wide totals and other unreturned ad sources require additional reports or permissions. Ads attributed GMV is not added to order sales. No automatic campaign changes or ad spending.
+
+## Limitations
+
+Sales counts are order totals for eligible THB orders, not recognized revenue or contribution margin. Product rankings are based on ordered item values; ticket redemption needs park ticketing data. Escrow coverage is shown and is not equivalent to bank payouts. Live API responses and full browser integration still require validation with an authorized shop. GitHub Pages alone cannot safely execute the API or serve confidential analytics. For remote access, deploy a separately authenticated HTTPS backend with secrets management and persistent storage. The current backend is loopback-only.
