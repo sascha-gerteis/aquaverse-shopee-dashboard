@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shopee analytics backend. Local or authenticated HTTPS hosting. Python 3.10+."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, re, ipaddress, urllib.request, urllib.parse, urllib.error
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -37,6 +37,9 @@ with db() as c:
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS orders(shop INTEGER, sn TEXT, created INTEGER, updated INTEGER, status TEXT, currency TEXT, total REAL, items TEXT, escrow REAL, fees REAL, PRIMARY KEY(shop,sn));
     CREATE TABLE IF NOT EXISTS ads_daily(shop INTEGER, campaign TEXT, day TEXT, name TEXT, ad_type TEXT, placement TEXT, metrics TEXT, PRIMARY KEY(shop,campaign,day));
+    CREATE TABLE IF NOT EXISTS ads_shop_daily(shop INTEGER, day TEXT, metrics TEXT, PRIMARY KEY(shop,day));
+    CREATE TABLE IF NOT EXISTS ads_campaign_info(shop INTEGER, campaign TEXT, info TEXT, PRIMARY KEY(shop,campaign));
+    CREATE TABLE IF NOT EXISTS order_extra(shop INTEGER, sn TEXT, info TEXT, PRIMARY KEY(shop,sn));
     """)
 try: os.chmod(DB,0o600)
 except OSError: pass
@@ -216,6 +219,36 @@ def authorize(url):
 def number(v):
     try: return float(v)
     except (TypeError,ValueError): return None
+def clean_number(x):
+    n=number(x)
+    return n if n is not None and __import__("math").isfinite(n) else None
+def period_bounds(days=30, start_date=None, end_date=None):
+    today=datetime.now(TH).date()
+    if start_date is not None or end_date is not None:
+        start=date.fromisoformat(str(start_date))
+        end=date.fromisoformat(str(end_date))
+    else:
+        days=int(days)
+        if not 1<=days<=90: raise ValueError("Select a period of 1 to 90 days.")
+        start=today-timedelta(days=days-1)
+        end=today
+    if start>end or end>today or (end-start).days>=90:
+        raise ValueError("Choose a valid date range of up to 90 days ending today or earlier.")
+    return start,end
+def coverage(shop,key,start,end,info):
+    old=read(key+":"+str(shop),{}) or {}
+    ranges=old.get("ranges",[])
+    if not ranges and old.get("start") and old.get("end"): ranges=[[old["start"],old["end"]]]
+    ranges=sorted(ranges+[[start.isoformat(),end.isoformat()]])
+    merged=[]
+    for a,b in ranges:
+        if merged and date.fromisoformat(a)<=date.fromisoformat(merged[-1][1])+timedelta(days=1):
+            merged[-1][1]=max(merged[-1][1],b)
+        else: merged.append([a,b])
+    info.update(start=start.isoformat(),end=end.isoformat(),days=(end-start).days+1,ranges=merged,time=int(time.time()))
+    write(key+":"+str(shop),info)
+    return info
+
 def save_orders(shop,orders):
     with db() as c:
         for o in orders:
@@ -224,14 +257,18 @@ def save_orders(shop,orders):
             items=[]
             for item in o.get("item_list") or []:
                 items.append({"id":str(item.get("item_id","")),"model":str(item.get("model_id","")),"name":item.get("item_name") or "Unnamed item","variation":item.get("model_name",""),"qty":int(item.get("model_quantity_purchased") or 0),"unit":number(item.get("model_discounted_price"))})
+            line_values=[i["unit"]*i["qty"] for i in items if i["unit"] is not None]
+            extra={"pay_time":int(o.get("pay_time") or 0),"item_subtotal":sum(line_values) if items and len(line_values)==len(items) else None,"shipping_fee":clean_number(o.get("actual_shipping_fee"))}
+            c.execute("INSERT OR REPLACE INTO order_extra VALUES (?,?,?)",(shop,sn,json.dumps(extra)))
             c.execute("""INSERT INTO orders(shop,sn,created,updated,status,currency,total,items) VALUES (?,?,?,?,?,?,?,?)
               ON CONFLICT(shop,sn) DO UPDATE SET created=excluded.created,updated=excluded.updated,status=excluded.status,currency=excluded.currency,total=excluded.total,items=excluded.items""",
               (shop,sn,int(o.get("create_time") or 0),int(o.get("update_time") or 0),o.get("order_status","UNKNOWN"),o.get("currency",""),number(o.get("total_amount")),json.dumps(items,ensure_ascii=False)))
-def sync(days):
-    days=int(days)
-    if days not in (7,30,90): raise ValueError("Select 7, 30 or 90 days.")
+def sync(days=30,start_date=None,end_date=None):
+    first,last=period_bounds(days,start_date,end_date)
     t=ensure_token(); shop=t["shop_id"]
-    end=int(time.time()); start=int((datetime.now(TH).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=days-1)).timestamp()); pos=start; seen=set()
+    start=int(datetime.combine(first,datetime.min.time(),TH).timestamp())
+    end=min(int(time.time()),int(datetime.combine(last+timedelta(days=1),datetime.min.time(),TH).timestamp())-1)
+    pos=start; seen=set()
     # API permits a maximum 15-day window; 14-day chunks avoid boundary issues.
     while pos<end:
         stop=min(end,pos+14*86400)
@@ -249,13 +286,12 @@ def sync(days):
     ids=sorted(seen)
     count=0
     for i in range(0,len(ids),50):
-        r=call("/api/v2/order/get_order_detail",{"order_sn_list":",".join(ids[i:i+50]),"response_optional_fields":"total_amount,item_list"},shop=True).get("response",{})
+        r=call("/api/v2/order/get_order_detail",{"order_sn_list":",".join(ids[i:i+50]),"response_optional_fields":"total_amount,item_list,pay_time,actual_shipping_fee"},shop=True).get("response",{})
         orders=r.get("order_list",[])
         save_orders(shop,orders); count+=len(orders)
         time.sleep(.12)
     if count!=len(ids): raise RuntimeError("Partial order detail response. Retry sync to complete the selected range.")
-    write("sync:"+str(shop),{"time":int(time.time()),"days":days,"orders":count})
-    return {"orders":count,"days":days}
+    return coverage(shop,"sync",first,last,{"orders":count})
 def finance(limit):
     limit=min(100,max(1,int(limit)))
     shop=ensure_token()["shop_id"]
@@ -273,11 +309,10 @@ def finance(limit):
             count+=1
         time.sleep(.12)
     return {"updated":count,"attempted":len(rows)}
-def ads_sync(days):
-    days=int(days)
-    if days not in (7,30,90): raise ValueError("Select 7, 30 or 90 days.")
+def ads_sync(days=30,start_date=None,end_date=None):
+    start,end=period_bounds(days,start_date,end_date)
     shop=ensure_token()["shop_id"]
-    ids=set(); offset=0
+    ids=set(); offset=0; settings={}; meta_warning=None
     while True:
         result=call("/api/v2/ads/get_product_level_campaign_id_list",{"ad_type":"all","offset":offset,"limit":100},shop=True)
         resp=result.get("response")
@@ -292,8 +327,20 @@ def ads_sync(days):
         if not resp.get("has_next_page"): break
         if len(ids)==before: raise RuntimeError("Campaign pagination did not advance.")
         offset+=len(batch)
-    end=datetime.now(TH).date()
-    start=end-timedelta(days=days-1)
+    for i in range(0,len(ids),100):
+        try:
+            settings_response=call("/api/v2/ads/get_product_level_campaign_setting_info",{"campaign_id_list":",".join(sorted(ids)[i:i+100]),"info_type_list":"1,2,3,4"},shop=True).get("response",{})
+            groups=settings_response if isinstance(settings_response,list) else [settings_response]
+            for group in groups:
+                for c in group.get("campaign_list") or []:
+                    common=c.get("common_info") or {}
+                    auto=c.get("auto_bidding_info") or {}
+                    settings[str(c.get("campaign_id"))]={"name":common.get("ad_name"),"status":common.get("campaign_status"),"bidding_method":common.get("bidding_method"),"budget":clean_number(common.get("campaign_budget")),"item_ids":[str(x) for x in common.get("item_id_list",[])],"roas_target":clean_number(auto.get("roas_target"))}
+        except (RuntimeError,ValueError,TypeError) as e:
+            meta_warning=str(e)[:240]
+            break
+    with db() as c:
+        c.executemany("INSERT OR REPLACE INTO ads_campaign_info VALUES (?,?,?)",[(shop,cid,json.dumps(v)) for cid,v in settings.items()])
     rows={}
     pos=start
     ids=sorted(ids)
@@ -324,9 +371,39 @@ def ads_sync(days):
     with db() as c:
         c.execute("DELETE FROM ads_daily WHERE shop=? AND day>=? AND day<=?",(shop,start.isoformat(),end.isoformat()))
         c.executemany("INSERT INTO ads_daily VALUES (?,?,?,?,?,?,?)",rows.values())
-    info={"time":int(time.time()),"days":days,"campaigns":len(ids),"rows":len(rows)}
-    write("ads_sync:"+str(shop),info)
-    return info
+    return coverage(shop,"ads_sync",start,end,{"campaigns":len(ids),"rows":len(rows),"metadata_campaigns":len(settings),"metadata_warning":meta_warning})
+
+def shop_ads_sync(days=30,start_date=None,end_date=None):
+    first,last=period_bounds(days,start_date,end_date)
+    shop=ensure_token()["shop_id"]
+    pos=first
+    rows={}
+    keys=("impression","clicks","expense","broad_gmv","broad_order","direct_gmv","direct_order","direct_item_sold","broad_item_sold")
+    while pos<=last:
+        stop=min(last,pos+timedelta(days=27))
+        request_start=pos if pos<stop else pos-timedelta(days=1)
+        out=call("/api/v2/ads/get_all_cpc_ads_daily_performance",{"start_date":request_start.strftime("%d-%m-%Y"),"end_date":stop.strftime("%d-%m-%Y")},shop=True)
+        if out.get("warning"): raise RuntimeError("Shop-level ads response is incomplete.")
+        payload=out.get("response")
+        if isinstance(payload,list): records=payload
+        elif isinstance(payload,dict) and "date" in payload: records=[payload]
+        elif isinstance(payload,dict): records=next((payload[k] for k in ("metrics_list","performance_list","daily_performance_list") if isinstance(payload.get(k),list)),None)
+        else: records=None
+        if records is None: raise RuntimeError("Unrecognized shop-level ads response. No totals inferred.")
+        for m in records:
+            try:
+                raw=str(m.get("date",""))
+                day=date.fromisoformat(raw) if re.fullmatch(r"\d{4}-\d{2}-\d{2}",raw) else datetime.strptime(raw,"%d-%m-%Y").date()
+            except (ValueError,TypeError): raise RuntimeError("Unrecognized shop-level ads reporting date.")
+            if first<=day<=last:
+                metrics={k:clean_number(m.get(k)) for k in keys}
+                if not any(metrics[k] is not None for k in ("expense","broad_gmv","impression","clicks")): raise RuntimeError("Shop ads response lacks performance metrics.")
+                rows[day.isoformat()]=(shop,day.isoformat(),json.dumps(metrics))
+        pos=stop+timedelta(days=1)
+    with db() as c:
+        c.execute("DELETE FROM ads_shop_daily WHERE shop=? AND day>=? AND day<=?",(shop,first.isoformat(),last.isoformat()))
+        c.executemany("INSERT INTO ads_shop_daily VALUES (?,?,?)",rows.values())
+    return coverage(shop,"shop_ads_sync",first,last,{"rows":len(rows)})
 
 def verify_shop():
     t=ensure_token()
@@ -339,13 +416,17 @@ def verify_shop():
 def status():
     t=token(); shop=t["shop_id"] if t else None
     return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
-            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
+            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
     if not t: return {"orders":[],"ads":[]}
     with db() as c: rows=c.execute("SELECT * FROM orders WHERE shop=? ORDER BY created DESC",(t["shop_id"],)).fetchall()
     with db() as c: ads=c.execute("SELECT * FROM ads_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],)).fetchall()
-    return {"orders":[dict(row,items=json.loads(row["items"])) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"])) for row in ads]}
+    with db() as c:
+        extra={r["sn"]:json.loads(r["info"]) for r in c.execute("SELECT sn,info FROM order_extra WHERE shop=?",(t["shop_id"],))}
+        meta={r["campaign"]:json.loads(r["info"]) for r in c.execute("SELECT campaign,info FROM ads_campaign_info WHERE shop=?",(t["shop_id"],))}
+        shop_ads=[dict(r,metrics=json.loads(r["metrics"])) for r in c.execute("SELECT day,metrics FROM ads_shop_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],))]
+    return {"orders":[dict(row,items=json.loads(row["items"]),extra=extra.get(row["sn"],{})) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"]),info=meta.get(row["campaign"],{})) for row in ads],"shop_ads":shop_ads,"campaigns":meta}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
@@ -405,9 +486,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif p=="/api/auth": result={"url":auth_link(bool(body.get("legacy",False)))}
                 elif p=="/api/authorize": result=authorize(str(body.get("url","")))
                 elif p=="/api/verify": result=verify_shop()
-                elif p=="/api/sync": result=sync(body.get("days",30))
+                elif p=="/api/sync": result=sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/finance": result=finance(body.get("limit",20))
-                elif p=="/api/ads": result=ads_sync(body.get("days",30))
+                elif p=="/api/ads": result=ads_sync(body.get("days",30),body.get("start"),body.get("end"))
+                elif p=="/api/shop-ads": result=shop_ads_sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/disconnect": save_token(None); PENDING.clear(); result=status()
                 else: return self.send(404,{"error":"Not found"})
             self.send(200,result)
