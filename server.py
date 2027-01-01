@@ -2,6 +2,7 @@
 """Shopee analytics backend. Local or authenticated HTTPS hosting. Python 3.10+."""
 from datetime import datetime, timedelta, timezone
 import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, re, ipaddress, urllib.request, urllib.parse, urllib.error
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -20,7 +21,7 @@ DASH_PASSWORD = os.getenv("DASHBOARD_PASSWORD","")
 if CLOUD and (urllib.parse.urlsplit(ORIGIN).scheme != "https" or not HOST_NAME or len(DASH_PASSWORD)<20):
     raise RuntimeError("HTTPS dashboard origin and a strong DASHBOARD_PASSWORD are required for cloud hosting.")
 CALLBACK = os.getenv("SHOPEE_CALLBACK_URL","https://sascha-gerteis.github.io/aquaverse-shopee-dashboard/callback.html")
-HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://partner.test-stable.shopeemobile.com"
+HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://openplatform.sandbox.test-stable.shopee.sg"
 AUTH = "https://open.shopee.com/auth" if MODE=="live" else "https://open.sandbox.test-stable.shopee.com/auth"
 TH = timezone(timedelta(hours=7))
 LOCK = threading.RLock()
@@ -53,13 +54,19 @@ def save_token(v):
 def credentials():
     if not CFG["key"]: raise ValueError("Enter your Partner ID and Partner Key in Settings first.")
     key=CFG["key"]
-    if CFG["key_format"]=="without_prefix" and key.startswith("shpk"): key=key[4:]
     return CFG["partner_id"], key
 def signed(path, stamp, access="", shop=None):
     pid,key=credentials()
     base=str(pid)+path+str(stamp)
     if shop is not None: base+=access+str(shop)
-    return hmac.new(key.encode("utf-8"),base.encode("utf-8"),hashlib.sha256).hexdigest()
+    mode=CFG["key_format"]
+    if mode=="hex_decoded":
+        secret=bytes.fromhex(key[4:] if key.startswith("shpk") else key)
+    elif mode=="without_prefix":
+        secret=key.removeprefix("shpk").encode("utf-8")
+    else:
+        secret=key.encode("utf-8")
+    return hmac.new(secret,base.encode("utf-8"),hashlib.sha256).hexdigest()
 def api_error(path, out=None, http=None):
     out=out if isinstance(out,dict) else {}
     code=str(out.get("error") or "")
@@ -83,9 +90,12 @@ def api_error(path, out=None, http=None):
                 hint="Source IP "+raw+" is not declared. "+hint
                 break
             except ValueError: pass
-    print(prefix+(" ["+code+"]" if code else ""),flush=True)
+    rid=str(out.get("request_id") or "")
+    rid=rid if re.fullmatch(r"[a-zA-Z0-9_-]{8,96}",rid) else ""
+    print(prefix+(" ["+code+"]" if code else "")+(" request_id="+rid if rid else ""),flush=True)
     err=RuntimeError(prefix+(" ["+code+"]" if code else "")+". "+hint)
     err.shopee_code=code
+    err.request_id=rid
     return err
 
 def call(path, params=None, body=None, shop=False):
@@ -106,34 +116,48 @@ def call(path, params=None, body=None, shop=False):
     except urllib.error.HTTPError as e:
         try: error_body=json.loads(e.read(65536))
         except (ValueError,OSError): error_body={}
-        raise api_error(path,error_body,e.code) from None
+        err=api_error(path,error_body,e.code)
+        try:
+            err.clock_skew_seconds=round(parsedate_to_datetime(e.headers["Date"]).timestamp()-time.time())
+        except (TypeError,ValueError,KeyError,AttributeError):
+            err.clock_skew_seconds=None
+        raise err from None
     except (urllib.error.URLError,TimeoutError,OSError):
         raise RuntimeError("Could not reach Shopee. Check internet access and retry.") from None
     if out.get("error"):
         raise api_error(path,out)
     return out
 def check_partner():
-    # Read-only partner endpoint; no shop token or code required.
+    # Test documented text-key signing first. Only probe alternate encodings on signature rejection.
     with LOCK:
         credentials()
         original=CFG["key_format"]
-        formats=[original]
-        if CFG["key"].startswith("shpk"):
-            formats.append("without_prefix" if original=="full" else "full")
+        key=CFG["key"]
+        prefixed=key.startswith("shpk")
+        hex_part=key[4:] if prefixed else key
+        formats=list(dict.fromkeys([original,"full"]+(["without_prefix"] if prefixed else [])+(["hex_decoded"] if re.fullmatch(r"(?:[0-9a-fA-F]{2})+",hex_part) else [])))
+        attempts=[]
+        print("PARTNER_CHECK config: partner_id="+str(CFG["partner_id"])+" mode="+MODE+" key_length="+str(len(key))+" shpk_prefix="+str(prefixed),flush=True)
         for i, form in enumerate(formats):
             CFG["key_format"]=form
             try:
                 out=call("/api/v2/public/get_shops_by_partner",{"page_no":1,"page_size":1})
                 result=out.get("response",out)
                 shops=result.get("authed_shop_list",[])
-                PARTNER_CHECK.update(status="verified",key_format=form,checked_at=int(time.time()),authorized_shop_present=bool(shops),message="Shopee accepted the partner signature.")
+                attempts.append({"format":form,"result":"accepted"})
+                PARTNER_CHECK.update(status="verified",key_format=form,checked_at=int(time.time()),authorized_shop_present=bool(shops),message="Shopee accepted the partner signature.",attempts=attempts)
                 print("PARTNER_CHECK verified; key format="+form+"; authorized shop present="+str(bool(shops)),flush=True)
                 return dict(PARTNER_CHECK)
             except RuntimeError as e:
-                if getattr(e,"shopee_code","")=="error_sign" and i+1<len(formats):
+                code=getattr(e,"shopee_code","")
+                rid=getattr(e,"request_id","")
+                skew=getattr(e,"clock_skew_seconds",None)
+                attempts.append({"format":form,"result":code or "request_failed","request_id":rid,"clock_skew_seconds":skew})
+                print("PARTNER_CHECK attempt="+form+" result="+(code or "request_failed")+" clock_skew_seconds="+str(skew),flush=True)
+                if code=="error_sign" and i+1<len(formats):
                     continue
                 CFG["key_format"]=original
-                PARTNER_CHECK.update(status="failed",checked_at=int(time.time()),message=str(e),key_format=None,authorized_shop_present=None)
+                PARTNER_CHECK.update(status="failed",checked_at=int(time.time()),message=str(e),key_format=None,authorized_shop_present=None,attempts=attempts)
                 print("PARTNER_CHECK failed: "+str(e),flush=True)
                 return dict(PARTNER_CHECK)
 def startup_check():
@@ -162,8 +186,10 @@ def auth_link(legacy=False):
     pid,_=credentials()
     if PARTNER_CHECK.get("status")!="verified":
         check=check_partner()
-        if check.get("status")=="failed" and "[error_sign]" in check.get("message",""):
-            raise ValueError("Shopee rejected the configured partner key. Re-copy the Live API Partner Key into Render, then try Test API credentials.")
+        # The public shop-list endpoint is diagnostic, not a prerequisite for authorization.
+        # Allow a fresh authorization attempt even if this app cannot access that endpoint.
+        if check.get("status")=="failed":
+            print("PARTNER_CHECK inconclusive for authorization; continuing with fresh link",flush=True)
     state=secrets.token_urlsafe(32)
     PENDING.clear()
     PENDING[state]=time.time()+900
