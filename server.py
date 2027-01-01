@@ -287,10 +287,16 @@ def sync(days=30,start_date=None,end_date=None):
         pos=stop
     ids=sorted(seen)
     count=0
+    with JOB_LOCK:
+        if SYNC_JOB and SYNC_JOB["status"]=="running" and SYNC_JOB["stage"]=="orders":
+            SYNC_JOB["progress"]={"done":0,"total":len(ids)}
     for i in range(0,len(ids),50):
         r=call("/api/v2/order/get_order_detail",{"order_sn_list":",".join(ids[i:i+50]),"response_optional_fields":"total_amount,item_list,pay_time,actual_shipping_fee"},shop=True).get("response",{})
         orders=r.get("order_list",[])
         save_orders(shop,orders); count+=len(orders)
+        with JOB_LOCK:
+            if SYNC_JOB and SYNC_JOB["status"]=="running" and SYNC_JOB["stage"]=="orders":
+                SYNC_JOB["progress"]={"done":count,"total":len(ids)}
         time.sleep(.12)
     if count!=len(ids): raise RuntimeError("Partial order detail response. Retry sync to complete the selected range.")
     return coverage(shop,"sync",first,last,{"orders":count})
@@ -413,26 +419,35 @@ def sync_job_status():
 def launch_sync(body):
     global SYNC_JOB
     first,last=period_bounds(body.get("days",30),body.get("start"),body.get("end"))
+    # Return an existing job before waiting for the API lock.
+    with JOB_LOCK:
+        if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
     ensure_token()
     scope=body.get("scope","all")
     stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync)] if scope=="all" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync)]
     with JOB_LOCK:
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
         job_id=secrets.token_hex(8)
-        SYNC_JOB={"id":job_id,"status":"running","start":first.isoformat(),"end":last.isoformat(),"stage":"starting","results":[]}
+        SYNC_JOB={"id":job_id,"status":"running","start":first.isoformat(),"end":last.isoformat(),"stage":"starting","results":[],"progress":None}
+    print("SYNC_JOB started: "+scope+" "+first.isoformat()+" to "+last.isoformat(),flush=True)
     def run():
         with LOCK:
             for label,fn in stages:
-                with JOB_LOCK: SYNC_JOB["stage"]=label
+                with JOB_LOCK:
+                    SYNC_JOB["stage"]=label
+                    SYNC_JOB["progress"]=None
+                print("SYNC_JOB stage: "+label,flush=True)
                 try:
                     out=fn(start_date=first.isoformat(),end_date=last.isoformat())
                     result={"stage":label,"status":"ok","orders":out.get("orders"),"rows":out.get("rows")}
                 except Exception as e:
                     result={"stage":label,"status":"failed","message":str(e)[:240] if isinstance(e,(ValueError,RuntimeError)) else "Unexpected sync error. Retry this stage."}
+                print("SYNC_JOB result: "+json.dumps(result,ensure_ascii=True),flush=True)
                 with JOB_LOCK: SYNC_JOB["results"].append(result)
             with JOB_LOCK:
                 SYNC_JOB["status"]="completed" if all(x["status"]=="ok" for x in SYNC_JOB["results"]) else "partial"
                 SYNC_JOB["stage"]="done"
+            print("SYNC_JOB finished: "+SYNC_JOB["status"],flush=True)
     threading.Thread(target=run,daemon=True).start()
     return sync_job_status()
 
