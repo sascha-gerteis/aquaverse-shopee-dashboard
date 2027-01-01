@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Local-only Shopee analytics server. Python 3.10+, no dependencies."""
+"""Shopee analytics backend. Local or authenticated HTTPS hosting. Python 3.10+."""
 from datetime import datetime, timedelta, timezone
-import os, json, sqlite3, hmac, hashlib, time, secrets, threading, urllib.request, urllib.parse, urllib.error
+import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / ".local"
+DATA = Path(os.getenv("DASHBOARD_DATA_DIR", str(ROOT / ".local")))
 DATA.mkdir(exist_ok=True, mode=0o700)
 MODE = os.getenv("SHOPEE_ENV", "sandbox").lower()
 if MODE not in ("sandbox", "live"): raise RuntimeError("Invalid SHOPEE_ENV")
 DB = DATA / ("commerce-live.sqlite3" if MODE=="live" else "commerce.sqlite3")
-ORIGIN = "http://127.0.0.1:8766"
-CALLBACK = "https://sascha-gerteis.github.io/aquaverse-shopee-dashboard/callback.html"
+CLOUD_ORIGIN = os.getenv("DASHBOARD_ORIGIN") or os.getenv("RENDER_EXTERNAL_URL") or ""
+CLOUD = bool(CLOUD_ORIGIN)
+ORIGIN = CLOUD_ORIGIN.rstrip("/") if CLOUD else "http://127.0.0.1:8766"
+HOST_NAME = urllib.parse.urlsplit(ORIGIN).netloc
+DASH_PASSWORD = os.getenv("DASHBOARD_PASSWORD","")
+if CLOUD and (urllib.parse.urlsplit(ORIGIN).scheme != "https" or not HOST_NAME or len(DASH_PASSWORD)<20):
+    raise RuntimeError("HTTPS dashboard origin and a strong DASHBOARD_PASSWORD are required for cloud hosting.")
+CALLBACK = os.getenv("SHOPEE_CALLBACK_URL","https://sascha-gerteis.github.io/aquaverse-shopee-dashboard/callback.html")
 HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://partner.test-stable.shopeemobile.com"
 AUTH = "https://open.shopee.com/auth" if MODE=="live" else "https://open.sandbox.test-stable.shopee.com/auth"
 TH = timezone(timedelta(hours=7))
@@ -241,7 +247,7 @@ def verify_shop():
 
 def status():
     t=token(); shop=t["shop_id"] if t else None
-    return {"mode":MODE,"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
+    return {"mode":MODE,"hosted":CLOUD,"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
             "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
@@ -252,7 +258,23 @@ def data():
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
-        return self.headers.get("Host")=="127.0.0.1:8766"
+        return self.headers.get("Host","").lower()==HOST_NAME.lower()
+    def authenticated(self):
+        if not CLOUD: return True
+        try:
+            kind, raw = self.headers.get("Authorization","").split(" ",1)
+            if kind.lower()!="basic": return False
+            user, pwd = base64.b64decode(raw,validate=True).decode("utf-8").split(":",1)
+            return hmac.compare_digest(user.encode(),b"aquaverse") and hmac.compare_digest(pwd.encode(),DASH_PASSWORD.encode())
+        except (ValueError,UnicodeError): return False
+    def require_auth(self):
+        if self.authenticated(): return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate",'Basic realm="Aquaverse Commerce", charset="UTF-8"')
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Length","0")
+        self.end_headers()
+        return False
     def send(self,status_code,content,ctype="application/json; charset=utf-8"):
         if not isinstance(content,bytes): content=json.dumps(content,ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
@@ -261,17 +283,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy","no-referrer"); self.send_header("X-Frame-Options","DENY")
         self.end_headers(); self.wfile.write(content)
     def do_GET(self):
-        if not self.allowed(): return self.send(403,{"error":"Local host only"})
         p=urllib.parse.urlsplit(self.path).path
+        if p=="/healthz": return self.send(200,{"status":"ok"})
+        if not self.allowed(): return self.send(403,{"error":"Invalid host"})
+        if not self.require_auth(): return
         if p=="/api/status": return self.send(200,status())
         if p=="/api/data": return self.send(200,data())
         if p in ("/","/index.html","/callback.html"):
             f=ROOT/("index.html" if p=="/" else p[1:])
-            return self.send(200,f.read_bytes(),"text/html; charset=utf-8")
+            body=f.read_bytes()
+            if p in ("/","/index.html"): body=body.replace(b"<script>",b"<script>window.__AQUAVERSE_BACKEND__=true;</script><script>",1)
+            return self.send(200,body,"text/html; charset=utf-8")
         self.send(404,{"error":"Not found"})
     def do_POST(self):
         if not self.allowed() or self.headers.get("Origin")!=ORIGIN or not self.headers.get("Content-Type","").startswith("application/json"):
-            return self.send(403,{"error":"Local dashboard requests only."})
+            return self.send(403,{"error":"Same-origin dashboard requests only."})
+        if not self.require_auth(): return
         try:
             size=int(self.headers.get("Content-Length","0"))
             if size<0 or size>16000: raise ValueError("Invalid request size.")
@@ -279,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             p=urllib.parse.urlsplit(self.path).path
             with LOCK:
                 if p=="/api/config":
+                    if CLOUD: raise ValueError("Hosted credentials are configured securely on the server.")
                     pid=int(body.get("partner_id",0)); key=str(body.get("key","")).strip()
                     if pid<=0 or not key: raise ValueError("Enter the Partner ID and full API Partner Key.")
                     CFG.update(partner_id=pid,key=key); PENDING.clear(); result=status()
@@ -295,4 +323,4 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: self.send(500,{"error":"Unexpected local server error. Check the input and try again."})
 if __name__=="__main__":
     print("Aquaverse Commerce | http://127.0.0.1:8766/ | "+MODE)
-    ThreadingHTTPServer(("127.0.0.1",8766),Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0" if CLOUD else "127.0.0.1",int(os.getenv("PORT","8766")) if CLOUD else 8766),Handler).serve_forever()
