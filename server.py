@@ -11,7 +11,8 @@ DATA.mkdir(exist_ok=True, mode=0o700)
 MODE = os.getenv("SHOPEE_ENV", "sandbox").lower()
 if MODE not in ("sandbox", "live"): raise RuntimeError("Invalid SHOPEE_ENV")
 DB = DATA / ("commerce-live.sqlite3" if MODE=="live" else "commerce.sqlite3")
-CLOUD_ORIGIN = os.getenv("DASHBOARD_ORIGIN") or os.getenv("RENDER_EXTERNAL_URL") or ""
+RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN","").strip()
+CLOUD_ORIGIN = os.getenv("DASHBOARD_ORIGIN") or os.getenv("RENDER_EXTERNAL_URL") or ("https://"+RAILWAY_DOMAIN if RAILWAY_DOMAIN else "")
 CLOUD = bool(CLOUD_ORIGIN)
 ORIGIN = CLOUD_ORIGIN.rstrip("/") if CLOUD else "http://127.0.0.1:8766"
 HOST_NAME = urllib.parse.urlsplit(ORIGIN).netloc
