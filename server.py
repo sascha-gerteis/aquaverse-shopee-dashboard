@@ -28,6 +28,8 @@ LOCK = threading.RLock()
 CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "2063454" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "").strip(), "key_format":"full"}
 PENDING = {}
 PARTNER_CHECK = {"status":"not_checked"}
+SYNC_JOB = None
+JOB_LOCK = threading.Lock()
 def db():
     c = sqlite3.connect(DB, timeout=30)
     c.row_factory = sqlite3.Row
@@ -405,6 +407,35 @@ def shop_ads_sync(days=30,start_date=None,end_date=None):
         c.executemany("INSERT INTO ads_shop_daily VALUES (?,?,?)",rows.values())
     return coverage(shop,"shop_ads_sync",first,last,{"rows":len(rows)})
 
+def sync_job_status():
+    with JOB_LOCK:
+        return json.loads(json.dumps(SYNC_JOB)) if SYNC_JOB else None
+def launch_sync(body):
+    global SYNC_JOB
+    first,last=period_bounds(body.get("days",30),body.get("start"),body.get("end"))
+    ensure_token()
+    scope=body.get("scope","all")
+    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync)] if scope=="all" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync)]
+    with JOB_LOCK:
+        if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
+        job_id=secrets.token_hex(8)
+        SYNC_JOB={"id":job_id,"status":"running","start":first.isoformat(),"end":last.isoformat(),"stage":"starting","results":[]}
+    def run():
+        with LOCK:
+            for label,fn in stages:
+                with JOB_LOCK: SYNC_JOB["stage"]=label
+                try:
+                    out=fn(start_date=first.isoformat(),end_date=last.isoformat())
+                    result={"stage":label,"status":"ok","orders":out.get("orders"),"rows":out.get("rows")}
+                except Exception as e:
+                    result={"stage":label,"status":"failed","message":str(e)[:240] if isinstance(e,(ValueError,RuntimeError)) else "Unexpected sync error. Retry this stage."}
+                with JOB_LOCK: SYNC_JOB["results"].append(result)
+            with JOB_LOCK:
+                SYNC_JOB["status"]="completed" if all(x["status"]=="ok" for x in SYNC_JOB["results"]) else "partial"
+                SYNC_JOB["stage"]="done"
+    threading.Thread(target=run,daemon=True).start()
+    return sync_job_status()
+
 def verify_shop():
     t=ensure_token()
     r=call("/api/v2/shop/get_shop_info",shop=True)
@@ -415,7 +446,7 @@ def verify_shop():
 
 def status():
     t=token(); shop=t["shop_id"] if t else None
-    return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
+    return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"sync_job":sync_job_status(),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
             "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
@@ -460,6 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(): return self.send(403,{"error":"Invalid host"})
         if not self.require_auth(): return
         if p=="/api/status": return self.send(200,status())
+        if p=="/api/sync-job": return self.send(200,sync_job_status() or {"status":"none"})
         if p=="/api/data": return self.send(200,data())
         if p in ("/","/index.html","/callback.html"):
             f=ROOT/("index.html" if p=="/" else p[1:])
@@ -476,6 +508,8 @@ class Handler(BaseHTTPRequestHandler):
             if size<0 or size>16000: raise ValueError("Invalid request size.")
             body=json.loads(self.rfile.read(size))
             p=urllib.parse.urlsplit(self.path).path
+            if p=="/api/sync-job":
+                return self.send(200,launch_sync(body))
             with LOCK:
                 if p=="/api/config":
                     if CLOUD and os.getenv("SHOPEE_PARTNER_KEY"): raise ValueError("Hosted credentials are configured securely on the server.")
