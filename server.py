@@ -24,8 +24,9 @@ HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://partner.
 AUTH = "https://open.shopee.com/auth" if MODE=="live" else "https://open.sandbox.test-stable.shopee.com/auth"
 TH = timezone(timedelta(hours=7))
 LOCK = threading.RLock()
-CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "2063454" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "")}
+CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "2063454" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "").strip(), "key_format":"full"}
 PENDING = {}
+PARTNER_CHECK = {"status":"not_checked"}
 def db():
     c = sqlite3.connect(DB, timeout=30)
     c.row_factory = sqlite3.Row
@@ -51,7 +52,9 @@ def save_token(v):
     write("token:"+str(CFG["partner_id"]),v)
 def credentials():
     if not CFG["key"]: raise ValueError("Enter your Partner ID and Partner Key in Settings first.")
-    return CFG["partner_id"], CFG["key"]
+    key=CFG["key"]
+    if CFG["key_format"]=="without_prefix" and key.startswith("shpk"): key=key[4:]
+    return CFG["partner_id"], key
 def signed(path, stamp, access="", shop=None):
     pid,key=credentials()
     base=str(pid)+path+str(stamp)
@@ -81,7 +84,9 @@ def api_error(path, out=None, http=None):
                 break
             except ValueError: pass
     print(prefix+(" ["+code+"]" if code else ""),flush=True)
-    return RuntimeError(prefix+(" ["+code+"]" if code else "")+". "+hint)
+    err=RuntimeError(prefix+(" ["+code+"]" if code else "")+". "+hint)
+    err.shopee_code=code
+    return err
 
 def call(path, params=None, body=None, shop=False):
     pid,_=credentials()
@@ -107,6 +112,35 @@ def call(path, params=None, body=None, shop=False):
     if out.get("error"):
         raise api_error(path,out)
     return out
+def check_partner():
+    # Read-only partner endpoint; no shop token or code required.
+    with LOCK:
+        credentials()
+        original=CFG["key_format"]
+        formats=[original]
+        if CFG["key"].startswith("shpk"):
+            formats.append("without_prefix" if original=="full" else "full")
+        for i, form in enumerate(formats):
+            CFG["key_format"]=form
+            try:
+                out=call("/api/v2/public/get_shops_by_partner",{"page_no":1,"page_size":1})
+                result=out.get("response",out)
+                shops=result.get("authed_shop_list",[])
+                PARTNER_CHECK.update(status="verified",key_format=form,checked_at=int(time.time()),authorized_shop_present=bool(shops),message="Shopee accepted the partner signature.")
+                print("PARTNER_CHECK verified; key format="+form+"; authorized shop present="+str(bool(shops)),flush=True)
+                return dict(PARTNER_CHECK)
+            except RuntimeError as e:
+                if getattr(e,"shopee_code","")=="error_sign" and i+1<len(formats):
+                    continue
+                CFG["key_format"]=original
+                PARTNER_CHECK.update(status="failed",checked_at=int(time.time()),message=str(e),key_format=None,authorized_shop_present=None)
+                print("PARTNER_CHECK failed: "+str(e),flush=True)
+                return dict(PARTNER_CHECK)
+def startup_check():
+    if CFG["key"]:
+        try: check_partner()
+        except Exception: print("PARTNER_CHECK unavailable",flush=True)
+
 def update_token(result,shop):
     r=result.get("response",result)
     if not r.get("access_token") or not r.get("refresh_token"):
@@ -126,6 +160,10 @@ def ensure_token():
         return t
 def auth_link(legacy=False):
     pid,_=credentials()
+    if PARTNER_CHECK.get("status")!="verified":
+        check=check_partner()
+        if check.get("status")=="failed" and "[error_sign]" in check.get("message",""):
+            raise ValueError("Shopee rejected the configured partner key. Re-copy the Live API Partner Key into Render, then try Test API credentials.")
     state=secrets.token_urlsafe(32)
     PENDING.clear()
     PENDING[state]=time.time()+900
@@ -274,7 +312,7 @@ def verify_shop():
 
 def status():
     t=token(); shop=t["shop_id"] if t else None
-    return {"mode":MODE,"hosted":CLOUD,"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
+    return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
             "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
@@ -336,7 +374,8 @@ class Handler(BaseHTTPRequestHandler):
                     if CLOUD and os.getenv("SHOPEE_PARTNER_KEY"): raise ValueError("Hosted credentials are configured securely on the server.")
                     pid=int(body.get("partner_id",0)); key=str(body.get("key","")).strip()
                     if pid<=0 or not key: raise ValueError("Enter the Partner ID and full API Partner Key.")
-                    CFG.update(partner_id=pid,key=key); PENDING.clear(); result=status()
+                    CFG.update(partner_id=pid,key=key,key_format="full"); PARTNER_CHECK.clear(); PARTNER_CHECK.update(status="not_checked"); PENDING.clear(); result=status()
+                elif p=="/api/check-partner": result=check_partner()
                 elif p=="/api/auth": result={"url":auth_link(bool(body.get("legacy",False)))}
                 elif p=="/api/authorize": result=authorize(str(body.get("url","")))
                 elif p=="/api/verify": result=verify_shop()
@@ -350,4 +389,5 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: self.send(500,{"error":"Unexpected local server error. Check the input and try again."})
 if __name__=="__main__":
     print("Aquaverse Commerce | http://127.0.0.1:8766/ | "+MODE)
+    threading.Thread(target=startup_check,daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0" if CLOUD else "127.0.0.1",int(os.getenv("PORT","8766")) if CLOUD else 8766),Handler).serve_forever()
