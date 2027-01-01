@@ -17,7 +17,7 @@ HOST = "https://partner.shopeemobile.com" if MODE=="live" else "https://partner.
 AUTH = "https://open.shopee.com/auth" if MODE=="live" else "https://open.sandbox.test-stable.shopee.com/auth"
 TH = timezone(timedelta(hours=7))
 LOCK = threading.RLock()
-CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "0" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "")}
+CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "2063454" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "")}
 PENDING = {}
 def db():
     c = sqlite3.connect(DB, timeout=30)
@@ -91,11 +91,15 @@ def ensure_token():
             r=call("/api/v2/auth/access_token/get",body={"partner_id":pid,"shop_id":t["shop_id"],"refresh_token":t["refresh_token"]})
             t=update_token(r,t["shop_id"])
         return t
-def auth_link():
+def auth_link(legacy=False):
     pid,_=credentials()
     state=secrets.token_urlsafe(32)
     PENDING.clear()
     PENDING[state]=time.time()+900
+    if legacy:
+        path="/api/v2/shop/auth_partner"
+        stamp=int(time.time())
+        return HOST+path+"?"+urllib.parse.urlencode({"partner_id":pid,"timestamp":stamp,"sign":signed(path,stamp),"redirect":CALLBACK+"?state="+state})
     return AUTH+"?"+urllib.parse.urlencode({"partner_id":pid,"auth_type":"seller","redirect_uri":CALLBACK,"response_type":"code","state":state})
 def authorize(url):
     u=urllib.parse.urlsplit(url.strip())
@@ -227,10 +231,18 @@ def ads_sync(days):
     write("ads_sync:"+str(shop),info)
     return info
 
+def verify_shop():
+    t=ensure_token()
+    r=call("/api/v2/shop/get_shop_info",shop=True)
+    p=r.get("response",r)
+    info={"shop_id":t["shop_id"],"shop_name":p.get("shop_name") or "", "region":p.get("region") or "", "verified_at":int(time.time())}
+    write("shop_info:"+str(t["shop_id"]),info)
+    return info
+
 def status():
     t=token(); shop=t["shop_id"] if t else None
     return {"mode":MODE,"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
-            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
+            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
     if not t: return {"orders":[],"ads":[]}
@@ -270,8 +282,9 @@ class Handler(BaseHTTPRequestHandler):
                     pid=int(body.get("partner_id",0)); key=str(body.get("key","")).strip()
                     if pid<=0 or not key: raise ValueError("Enter the Partner ID and full API Partner Key.")
                     CFG.update(partner_id=pid,key=key); PENDING.clear(); result=status()
-                elif p=="/api/auth": result={"url":auth_link()}
+                elif p=="/api/auth": result={"url":auth_link(bool(body.get("legacy",False)))}
                 elif p=="/api/authorize": result=authorize(str(body.get("url","")))
+                elif p=="/api/verify": result=verify_shop()
                 elif p=="/api/sync": result=sync(body.get("days",30))
                 elif p=="/api/finance": result=finance(body.get("limit",20))
                 elif p=="/api/ads": result=ads_sync(body.get("days",30))
