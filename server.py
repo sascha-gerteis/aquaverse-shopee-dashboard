@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shopee analytics backend. Local or authenticated HTTPS hosting. Python 3.10+."""
 from datetime import datetime, timedelta, timezone
-import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, urllib.request, urllib.parse, urllib.error
+import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, re, ipaddress, urllib.request, urllib.parse, urllib.error
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -57,6 +57,32 @@ def signed(path, stamp, access="", shop=None):
     base=str(pid)+path+str(stamp)
     if shop is not None: base+=access+str(shop)
     return hmac.new(key.encode("utf-8"),base.encode("utf-8"),hashlib.sha256).hexdigest()
+def api_error(path, out=None, http=None):
+    out=out if isinstance(out,dict) else {}
+    code=str(out.get("error") or "")
+    code=code if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,95}",code) else ""
+    label=path.removeprefix("/api/v2/")
+    prefix="Shopee "+("HTTP "+str(http)+" " if http else "")+label
+    details={
+        "source_ip_undeclared":"Whitelist the Render service outbound IP addresses in Shopee App Details > IP Address Whitelist.",
+        "error_sign":"Check the Live API Partner Key and partner ID in Render.",
+        "error_partner_key_expired":"Rotate the Live API Partner Key and update Render.",
+        "invalid_partner_id":"Check the Live Partner ID.",
+        "error_auth":"Check the app's API permissions and shop authorization.",
+        "error_api_permission":"This app type does not have permission for this API.",
+        "error_api_call_restricted":"Check app restrictions in Shopee Open Platform."
+    }
+    hint=details.get(code,"Check Shopee app permissions and the fresh authorization code." if code else "Shopee rejected the HTTP request without a usable API error. Check IP whitelist and app restrictions.")
+    if code=="source_ip_undeclared":
+        for raw in re.findall(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])",str(out.get("message",""))):
+            try:
+                ipaddress.IPv4Address(raw)
+                hint="Source IP "+raw+" is not declared. "+hint
+                break
+            except ValueError: pass
+    print(prefix+(" ["+code+"]" if code else ""),flush=True)
+    return RuntimeError(prefix+(" ["+code+"]" if code else "")+". "+hint)
+
 def call(path, params=None, body=None, shop=False):
     pid,_=credentials()
     stamp=int(time.time())
@@ -73,13 +99,13 @@ def call(path, params=None, body=None, shop=False):
     try:
         with urllib.request.urlopen(req,timeout=35) as f: out=json.load(f)
     except urllib.error.HTTPError as e:
-        # Never include a signed URL or token in error text.
-        raise RuntimeError("Shopee HTTP "+str(e.code)+". Check API permissions, IP whitelist and sandbox configuration.") from None
+        try: error_body=json.loads(e.read(65536))
+        except (ValueError,OSError): error_body={}
+        raise api_error(path,error_body,e.code) from None
     except (urllib.error.URLError,TimeoutError,OSError):
         raise RuntimeError("Could not reach Shopee. Check internet access and retry.") from None
     if out.get("error"):
-        msg=str(out.get("error",""))[:100]
-        raise RuntimeError("Shopee returned "+msg+". Check the app's permissions, credentials and environment.")
+        raise api_error(path,out)
     return out
 def update_token(result,shop):
     r=result.get("response",result)
@@ -115,10 +141,10 @@ def authorize(url):
         raise ValueError("Paste the complete URL from the GitHub callback page.")
     q=urllib.parse.parse_qs(u.query)
     state=q.get("state",[""])[0]
-    if PENDING.get(state,0)<time.time(): raise ValueError("Authorization state expired or mismatched. Click Authorize shop again.")
     code=q.get("code",[""])[0]
     shop=q.get("shop_id",[""])[0]
-    if not code or not shop.isdigit(): raise ValueError("Shopee did not return a shop ID and authorization code.")
+    if not code or not shop.isdigit(): raise ValueError("Use Copy callback URL on the callback page after selecting the individual shop; the bare address is not enough.")
+    if PENDING.get(state,0)<time.time(): raise ValueError("Authorization state expired or mismatched. Click Authorize shop again.")
     pid,_=credentials()
     result=call("/api/v2/auth/token/get",body={"partner_id":pid,"shop_id":int(shop),"code":code})
     update_token(result,int(shop)); PENDING.pop(state,None)
