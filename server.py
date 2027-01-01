@@ -306,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             p=urllib.parse.urlsplit(self.path).path
             with LOCK:
                 if p=="/api/config":
-                    if CLOUD: raise ValueError("Hosted credentials are configured securely on the server.")
+                    if CLOUD and os.getenv("SHOPEE_PARTNER_KEY"): raise ValueError("Hosted credentials are configured securely on the server.")
                     pid=int(body.get("partner_id",0)); key=str(body.get("key","")).strip()
                     if pid<=0 or not key: raise ValueError("Enter the Partner ID and full API Partner Key.")
                     CFG.update(partner_id=pid,key=key); PENDING.clear(); result=status()
