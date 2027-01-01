@@ -2,6 +2,13 @@
 
 Read-only analytics for Shopee Thailand: overview, sales, orders, products, advertising, finance, management insights and connection diagnostics. Public GitHub Pages shows clearly labeled fictional sample data. No private data or credentials belong in this public repository.
 
+
+## Deploy the private live dashboard
+
+[Deploy to Render](https://render.com/deploy?repo=https://github.com/sascha-gerteis/aquaverse-shopee-dashboard)
+
+Review the free test service in your Render workspace, enter the rotated Live API Partner Key and a private password of at least 20 characters in Render's secret fields, and approve. Render provides an HTTPS service URL. Log in with username `aquaverse` and the password you set. Open Settings, authorize the actual store, and copy the full callback URL from the GitHub callback page into the hosted dashboard's Settings. The callback's local-launch shortcut is for desktop users only. Free Render storage is ephemeral: shop tokens and cached analytics can be lost when the service restarts; production requires persistent storage. GitHub Pages itself is not a live backend. No secrets are committed to the repository.
+
 ## Quick start (Windows)
 
 1. Download the repository ZIP and extract it. Install Python 3.10 or newer.
