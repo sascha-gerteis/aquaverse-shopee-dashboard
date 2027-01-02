@@ -44,6 +44,7 @@ with db() as c:
     CREATE TABLE IF NOT EXISTS order_extra(shop INTEGER, sn TEXT, info TEXT, PRIMARY KEY(shop,sn));
     CREATE TABLE IF NOT EXISTS gms_records(shop INTEGER, start TEXT, end TEXT, kind TEXT, entity_key TEXT, payload TEXT, PRIMARY KEY(shop,start,end,kind,entity_key));
     CREATE TABLE IF NOT EXISTS ams_records(shop INTEGER, source TEXT, start TEXT, end TEXT, channel TEXT, order_type TEXT, entity_key TEXT, payload TEXT, PRIMARY KEY(shop,source,start,end,channel,order_type,entity_key));
+    CREATE TABLE IF NOT EXISTS ads_account(shop INTEGER, source TEXT, payload TEXT, updated INTEGER, PRIMARY KEY(shop,source));
     """)
 try: os.chmod(DB,0o600)
 except OSError: pass
@@ -426,7 +427,7 @@ def launch_sync(body):
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
     ensure_token()
     scope=body.get("scope","all")
-    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)] if scope=="all" else ([("affiliate_ams",ams_sync)] if scope=="affiliate" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync)])
+    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync),("ads_account",ads_account_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)] if scope=="all" else ([("affiliate_ams",ams_sync)] if scope=="affiliate" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync),("ads_account",ads_account_sync),("gms_ads",gms_sync)])
     with JOB_LOCK:
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
         job_id=secrets.token_hex(8)
@@ -452,6 +453,25 @@ def launch_sync(body):
             print("SYNC_JOB finished: "+SYNC_JOB["status"],flush=True)
     threading.Thread(target=run,daemon=True).start()
     return sync_job_status()
+
+def ads_account_sync():
+    shop=ensure_token()["shop_id"]
+    results={}; errors=[]
+    for source,path in [
+        ("balance","/api/v2/ads/get_total_balance"),
+        ("shop_toggle","/api/v2/ads/get_shop_toggle_info"),
+        ("ads_facil","/api/v2/ads/get_ads_facil_shop_rate")]:
+        try:
+            result=call(path,shop=True).get("response",{})
+            if not isinstance(result,dict): raise RuntimeError("Unexpected response from "+path)
+            results[source]=result
+        except (RuntimeError,ValueError) as e: errors.append({"source":source,"error":str(e)[:220]})
+    with db() as c:
+        for source,payload in results.items():
+            c.execute("INSERT OR REPLACE INTO ads_account VALUES (?,?,?,?)",(shop,source,json.dumps(payload),int(time.time())))
+    info={"time":int(time.time()),"sources":list(results),"errors":errors}
+    write("ads_account_sync:"+str(shop),info)
+    return {"rows":len(results),"errors":errors,"sources":list(results)}
 
 def gms_sync(days=30,start_date=None,end_date=None):
     first,last=period_bounds(days,start_date,end_date)
@@ -660,19 +680,20 @@ def verify_shop():
 def status():
     t=token(); shop=t["shop_id"] if t else None
     return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"sync_job":sync_job_status(),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
-            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None,"gms_sync":read("gms_sync:"+str(shop)) if shop else None,"ams_sync":read("ams_sync:"+str(shop)) if shop else None}
+            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None,"gms_sync":read("gms_sync:"+str(shop)) if shop else None,"ads_account_sync":read("ads_account_sync:"+str(shop)) if shop else None,"ams_sync":read("ams_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
     if not t: return {"orders":[],"ads":[]}
     with db() as c: rows=c.execute("SELECT * FROM orders WHERE shop=? ORDER BY created DESC",(t["shop_id"],)).fetchall()
     with db() as c: ads=c.execute("SELECT * FROM ads_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],)).fetchall()
     with db() as c:
+        ads_account={r["source"]:json.loads(r["payload"]) for r in c.execute("SELECT source,payload FROM ads_account WHERE shop=?",(t["shop_id"],))}
         gms=[dict(r,payload=json.loads(r["payload"])) for r in c.execute("SELECT * FROM gms_records WHERE shop=? ORDER BY start DESC",(t["shop_id"],))]
         ams=[dict(r,payload=json.loads(r["payload"])) for r in c.execute("SELECT * FROM ams_records WHERE shop=? ORDER BY start DESC,source,channel,order_type",(t["shop_id"],))]
         extra={r["sn"]:json.loads(r["info"]) for r in c.execute("SELECT sn,info FROM order_extra WHERE shop=?",(t["shop_id"],))}
         meta={r["campaign"]:json.loads(r["info"]) for r in c.execute("SELECT campaign,info FROM ads_campaign_info WHERE shop=?",(t["shop_id"],))}
         shop_ads=[dict(r,metrics=json.loads(r["metrics"])) for r in c.execute("SELECT day,metrics FROM ads_shop_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],))]
-    return {"orders":[dict(row,items=json.loads(row["items"]),extra=extra.get(row["sn"],{})) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"]),info=meta.get(row["campaign"],{})) for row in ads],"shop_ads":shop_ads,"campaigns":meta,"gms":gms,"ams":ams}
+    return {"orders":[dict(row,items=json.loads(row["items"]),extra=extra.get(row["sn"],{})) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"]),info=meta.get(row["campaign"],{})) for row in ads],"shop_ads":shop_ads,"campaigns":meta,"gms":gms,"ams":ams,"ads_account":ads_account}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
