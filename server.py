@@ -426,7 +426,7 @@ def launch_sync(body):
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
     ensure_token()
     scope=body.get("scope","all")
-    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)] if scope=="all" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)]
+    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)] if scope=="all" else ([("affiliate_ams",ams_sync)] if scope=="affiliate" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync)])
     with JOB_LOCK:
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
         job_id=secrets.token_hex(8)
