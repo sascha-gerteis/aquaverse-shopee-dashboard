@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone, date
 import os, json, sqlite3, hmac, hashlib, time, secrets, threading, base64, re, ipaddress, urllib.request, urllib.parse, urllib.error
 from email.utils import parsedate_to_datetime
+from http.cookies import SimpleCookie, CookieError
+import subprocess, shutil
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,6 +29,12 @@ TH = timezone(timedelta(hours=7))
 LOCK = threading.RLock()
 CFG = {"partner_id": int(os.getenv("SHOPEE_PARTNER_ID", "2063454" if MODE=="live" else "1263083")), "key": os.getenv("SHOPEE_PARTNER_KEY", "").strip(), "key_format":"full"}
 PENDING = {}
+SESSION_COOKIE = "__Host-av_session"
+SHOP_COOKIE = "__Host-av_shop"
+COOKIE_LIFETIME = 90 * 86400
+OPENSSL = shutil.which("openssl")
+RECOVERY_ENABLED = bool(CLOUD and CFG["key"] and OPENSSL)
+TOKEN_WARNING = ""
 PARTNER_CHECK = {"status":"not_checked"}
 SYNC_JOB = None
 JOB_LOCK = threading.Lock()
@@ -59,6 +67,73 @@ def token():
     return read("token:"+str(CFG["partner_id"]))
 def save_token(v):
     write("token:"+str(CFG["partner_id"]),v)
+
+def cookie_key(label):
+    # Stable across restarts, isolated by host, partner, environment and password.
+    material=("Aquaverse Commerce/v1|"+ORIGIN+"|"+MODE+"|"+str(CFG["partner_id"])+"|"+DASH_PASSWORD).encode()
+    root=hmac.new(CFG["key"].encode(),material,hashlib.sha256).digest()
+    return hmac.new(root,label.encode(),hashlib.sha256).digest()
+
+def session_cookie():
+    body=str(int(time.time())+COOKIE_LIFETIME)+"."+secrets.token_urlsafe(24)
+    return body+"."+hmac.new(cookie_key("session"),body.encode(),hashlib.sha256).hexdigest()
+
+def session_expiry(value):
+    if not CLOUD or not CFG["key"] or len(value)>256: return 0
+    try:
+        exp,nonce,signature=value.split(".")
+        body=exp+"."+nonce
+        expected=hmac.new(cookie_key("session"),body.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected,signature): return 0
+        expiry=int(exp)
+        return expiry if time.time()<expiry<=time.time()+COOKIE_LIFETIME+60 else 0
+    except (ValueError,TypeError): return 0
+
+def crypt_token(raw,nonce,decrypt=False):
+    # OpenSSL AES-256-CTR with a fresh 128-bit IV; a separate HMAC authenticates
+    # the complete envelope before decryption. No credentials enter logs or JS.
+    cmd=[OPENSSL,"enc","-aes-256-ctr","-K",cookie_key("shop-encryption").hex(),"-iv",nonce.hex()]
+    if decrypt: cmd.append("-d")
+    return subprocess.run(cmd,input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,timeout=5).stdout
+
+def seal_shop(value):
+    raw=json.dumps({"until":int(time.time())+COOKIE_LIFETIME,"partner":CFG["partner_id"],"token":value},separators=(",",":")).encode()
+    nonce=secrets.token_bytes(16)
+    envelope=b"\x01"+nonce+crypt_token(raw,nonce)
+    tag=hmac.new(cookie_key("shop-authentication"),envelope,hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(envelope+tag).decode()
+
+def unseal_shop(value):
+    if not RECOVERY_ENABLED or not value or len(value)>3800: return None
+    try:
+        blob=base64.b64decode(value,altchars=b"-_",validate=True)
+        if len(blob)<50 or blob[0]!=1: return None
+        envelope,tag=blob[:-32],blob[-32:]
+        expected=hmac.new(cookie_key("shop-authentication"),envelope,hashlib.sha256).digest()
+        if not hmac.compare_digest(expected,tag): return None
+        decoded=json.loads(crypt_token(envelope[17:],envelope[1:17],True))
+        t=decoded["token"]
+        if decoded["until"]<time.time() or decoded["partner"]!=CFG["partner_id"]: return None
+        if not isinstance(t,dict) or not isinstance(t.get("shop_id"),int) or not isinstance(t.get("expires"),int): return None
+        if not all(isinstance(t.get(k),str) and t[k] for k in ("access_token","refresh_token")): return None
+        return t
+    except (ValueError,TypeError,KeyError,UnicodeError,subprocess.SubprocessError,OSError): return None
+
+def recovery_self_test():
+    global RECOVERY_ENABLED
+    if not CLOUD or not CFG["key"]: return
+    if RECOVERY_ENABLED:
+        try:
+            test={"shop_id":1,"expires":int(time.time())+3600,"access_token":"synthetic-test-access","refresh_token":"synthetic-test-refresh"}
+            sealed=seal_shop(test)
+            damaged=bytearray(base64.urlsafe_b64decode(sealed)); damaged[-1]^=1
+            assert unseal_shop(sealed)==test and unseal_shop(base64.urlsafe_b64encode(damaged).decode()) is None
+            assert session_expiry(session_cookie())>time.time()
+            print("AUTH_PERSISTENCE encrypted browser recovery self-test passed",flush=True)
+            return
+        except Exception: RECOVERY_ENABLED=False
+    print("AUTH_PERSISTENCE browser recovery unavailable; server-side credentials retained",flush=True)
+
 def credentials():
     if not CFG["key"]: raise ValueError("Enter your Partner ID and Partner Key in Settings first.")
     key=CFG["key"]
@@ -169,6 +244,7 @@ def check_partner():
                 print("PARTNER_CHECK failed: "+str(e),flush=True)
                 return dict(PARTNER_CHECK)
 def startup_check():
+    recovery_self_test()
     if CFG["key"]:
         try: check_partner()
         except Exception: print("PARTNER_CHECK unavailable",flush=True)
@@ -182,13 +258,19 @@ def update_token(result,shop):
     save_token(new)
     return new
 def ensure_token():
+    global TOKEN_WARNING
     with LOCK:
         t=token()
         if not t: raise ValueError("Authorize your Shopee shop first.")
         if t["expires"] <= time.time()+180:
             pid,_=credentials()
-            r=call("/api/v2/auth/access_token/get",body={"partner_id":pid,"shop_id":t["shop_id"],"refresh_token":t["refresh_token"]})
-            t=update_token(r,t["shop_id"])
+            try:
+                r=call("/api/v2/auth/access_token/get",body={"partner_id":pid,"shop_id":t["shop_id"],"refresh_token":t["refresh_token"]})
+                t=update_token(r,t["shop_id"])
+                TOKEN_WARNING=""
+            except RuntimeError as e:
+                TOKEN_WARNING=str(e)[:300]
+                raise
         return t
 def auth_link(legacy=False):
     pid,_=credentials()
@@ -207,6 +289,7 @@ def auth_link(legacy=False):
         return HOST+path+"?"+urllib.parse.urlencode({"partner_id":pid,"timestamp":stamp,"sign":signed(path,stamp),"redirect":CALLBACK+"?state="+state})
     return AUTH+"?"+urllib.parse.urlencode({"partner_id":pid,"auth_type":"seller","redirect_uri":CALLBACK,"response_type":"code","state":state})
 def authorize(url):
+    global TOKEN_WARNING
     u=urllib.parse.urlsplit(url.strip())
     expected=urllib.parse.urlsplit(CALLBACK)
     if (u.scheme,u.netloc,u.path)!=(expected.scheme,expected.netloc,expected.path):
@@ -219,7 +302,7 @@ def authorize(url):
     if PENDING.get(state,0)<time.time(): raise ValueError("Authorization state expired or mismatched. Click Authorize shop again.")
     pid,_=credentials()
     result=call("/api/v2/auth/token/get",body={"partner_id":pid,"shop_id":int(shop),"code":code})
-    update_token(result,int(shop)); PENDING.pop(state,None)
+    update_token(result,int(shop)); PENDING.pop(state,None); TOKEN_WARNING=""
     return {"shop_id":int(shop)}
 def number(v):
     try: return float(v)
@@ -442,7 +525,7 @@ def launch_sync(body):
                 print("SYNC_JOB stage: "+label,flush=True)
                 try:
                     out=fn(start_date=first.isoformat(),end_date=last.isoformat())
-                    result={"stage":label,"status":"partial" if out.get("errors") else "ok","orders":out.get("orders"),"rows":out.get("rows"),"counts":out.get("counts"),"message":"; ".join(x.get("error","") for x in out.get("errors",[])[:4]) if out.get("errors") else ""}
+                    result={"stage":label,"status":"partial" if out.get("errors") else "ok","orders":out.get("orders"),"rows":out.get("rows"),"counts":out.get("counts"),"message":"; ".join(x.get("error","") if isinstance(x,dict) else str(x) for x in out.get("errors",[])[:4]) if out.get("errors") else ""}
                 except Exception as e:
                     result={"stage":label,"status":"failed","message":str(e)[:240] if isinstance(e,(ValueError,RuntimeError)) else "Unexpected sync error. Retry this stage."}
                 print("SYNC_JOB result: "+json.dumps(result,ensure_ascii=True),flush=True)
@@ -454,7 +537,7 @@ def launch_sync(body):
     threading.Thread(target=run,daemon=True).start()
     return sync_job_status()
 
-def ads_account_sync():
+def ads_account_sync(days=30,start_date=None,end_date=None):
     shop=ensure_token()["shop_id"]
     results={}; errors=[]
     for source,path in [
@@ -624,6 +707,7 @@ def ams_sync(days=30,start_date=None,end_date=None):
         if page_no>=20: errors.append({"source":"conversions","error":"Shopee conversion report reached the 10,000-row API limit; narrow the date range to retrieve all rows."})
     except (RuntimeError,ValueError) as e: errors.append({"source":"conversions","error":str(e)[:220]})
     # Current affiliate and campaign setup, not performance totals.
+    targeted=[]
     for source,path,list_key,base in [
         ("targeted_campaigns","/api/v2/ams/get_targeted_campaign_list","campaign_list",{"page_size":100}),
         ("managed_affiliates","/api/v2/ams/get_managed_affiliate_list","affiliate_list",{"page_no":1,"page_size":100})]:
@@ -637,6 +721,7 @@ def ams_sync(days=30,start_date=None,end_date=None):
                 rows.extend(batch)
                 if len(batch)<int(q.get("page_size",100)): break
                 page_no+=1; time.sleep(.05)
+            if source=="targeted_campaigns": targeted=rows
             counts[source]=ams_save(shop,source,latest,latest,"AllChannel","",rows,lambda x:x.get("campaign_id") or x.get("affiliate_id"))
         except (RuntimeError,ValueError) as e: errors.append({"source":source,"error":str(e)[:220]})
     try:
@@ -712,7 +797,7 @@ def verify_shop():
 
 def status():
     t=token(); shop=t["shop_id"] if t else None
-    return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"sync_job":sync_job_status(),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
+    return {"mode":MODE,"hosted":CLOUD,"credentials_saved":bool(os.getenv("SHOPEE_PARTNER_KEY")),"browser_recovery":RECOVERY_ENABLED,"token_warning":TOKEN_WARNING,"partner_check":dict(PARTNER_CHECK),"sync_job":sync_job_status(),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
             "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None,"gms_sync":read("gms_sync:"+str(shop)) if shop else None,"ads_account_sync":read("ads_account_sync:"+str(shop)) if shop else None,"ams_sync":read("ams_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
@@ -731,8 +816,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
         return self.headers.get("Host","").lower()==HOST_NAME.lower()
+    def cookie(self,name):
+        try:
+            c=SimpleCookie()
+            c.load(self.headers.get("Cookie",""))
+            return c[name].value if name in c else ""
+        except (CookieError,ValueError): return ""
     def authenticated(self):
         if not CLOUD: return True
+        if session_expiry(self.cookie(SESSION_COOKIE)): return True
         try:
             kind, raw = self.headers.get("Authorization","").split(" ",1)
             if kind.lower()!="basic": return False
@@ -740,7 +832,18 @@ class Handler(BaseHTTPRequestHandler):
             return hmac.compare_digest(user.encode(),b"aquaverse") and hmac.compare_digest(pwd.encode(),DASH_PASSWORD.encode())
         except (ValueError,UnicodeError): return False
     def require_auth(self):
-        if self.authenticated(): return True
+        if self.authenticated():
+            self.auth_ok=True
+            # Restore only when the temporary database has been lost.
+            # Never overwrite a newer server token with an older device backup.
+            if RECOVERY_ENABLED and not token():
+                restored=unseal_shop(self.cookie(SHOP_COOKIE))
+                if restored:
+                    with LOCK:
+                        if not token():
+                            save_token(restored)
+                            print("AUTH_PERSISTENCE shop authorization restored from encrypted browser backup",flush=True)
+            return True
         self.send_response(401)
         self.send_header("WWW-Authenticate",'Basic realm="Aquaverse Commerce", charset="UTF-8"')
         self.send_header("Cache-Control","no-store")
@@ -753,13 +856,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type",ctype); self.send_header("Content-Length",str(len(content)))
         self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer"); self.send_header("X-Frame-Options","DENY")
+        if CLOUD and getattr(self,"auth_ok",False):
+            attrs="; Path=/; Secure; HttpOnly; SameSite=Lax"
+            if CFG["key"] and session_expiry(self.cookie(SESSION_COOKIE))<time.time()+7*86400:
+                self.send_header("Set-Cookie",SESSION_COOKIE+"="+session_cookie()+"; Max-Age="+str(COOKIE_LIFETIME)+attrs)
+            if getattr(self,"clear_shop_cookie",False):
+                self.send_header("Set-Cookie",SHOP_COOKIE+"=; Max-Age=0"+attrs)
+            elif RECOVERY_ENABLED:
+                try:
+                    t=token()
+                    if t and t!=unseal_shop(self.cookie(SHOP_COOKIE)):
+                        sealed=seal_shop(t)
+                        if len(sealed)<3800:
+                            self.send_header("Set-Cookie",SHOP_COOKIE+"="+sealed+"; Max-Age="+str(COOKIE_LIFETIME)+attrs)
+                except (RuntimeError,ValueError,OSError,subprocess.SubprocessError,sqlite3.Error):
+                    print("AUTH_PERSISTENCE browser backup could not be updated",flush=True)
         self.end_headers(); self.wfile.write(content)
     def do_GET(self):
         p=urllib.parse.urlsplit(self.path).path
         if p=="/healthz": return self.send(200,{"status":"ok"})
         if not self.allowed(): return self.send(403,{"error":"Invalid host"})
         if not self.require_auth(): return
-        if p=="/api/status": return self.send(200,status())
+        if p=="/api/status":
+            # Refresh expired access tokens before returning status, unless a sync
+            # is already running (its own API calls handle refresh).
+            t=token()
+            job=sync_job_status()
+            if t and t["expires"]<=time.time()+180 and not (job and job["status"]=="running"):
+                try: ensure_token()
+                except (RuntimeError,ValueError): pass
+            return self.send(200,status())
         if p=="/api/sync-job": return self.send(200,sync_job_status() or {"status":"none"})
         if p=="/api/data": return self.send(200,data())
         if p in ("/","/index.html","/callback.html"):
@@ -795,7 +921,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif p=="/api/shop-ads": result=shop_ads_sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/gms": result=gms_sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/ams": result=ams_sync(body.get("days",30),body.get("start"),body.get("end"))
-                elif p=="/api/disconnect": save_token(None); PENDING.clear(); result=status()
+                elif p=="/api/disconnect": save_token(None); PENDING.clear(); self.clear_shop_cookie=True; result=status()
                 else: return self.send(404,{"error":"Not found"})
             self.send(200,result)
         except (ValueError,RuntimeError) as e: self.send(400,{"error":str(e)[:300]})
