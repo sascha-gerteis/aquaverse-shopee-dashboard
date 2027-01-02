@@ -31,3 +31,20 @@ Uses the documented product-level campaign ID list and daily performance API. Sy
 ## Limitations
 
 Sales counts are order totals for eligible THB orders, not recognized revenue or contribution margin. Product rankings are based on ordered item values; ticket redemption needs park ticketing data. Escrow coverage is shown and is not equivalent to bank payouts. Live API responses and full browser integration still require validation with an authorized shop. GitHub Pages alone cannot safely execute the API or serve confidential analytics. For remote access, deploy a separately authenticated HTTPS backend with secrets management and persistent storage. The current backend is loopback-only.
+
+## Expanded Shopee coverage (read-only)
+
+The live backend now attempts five data families in a full sync:
+
+- Orders and order details.
+- Product CPC campaigns and shop-level CPC daily performance.
+- GMV Max / GMS campaign and item performance.
+- Affiliate Marketing Solution (AMS): shop performance, channel breakdowns (AllChannel, SocialMedia, ShopeeVideo, LiveStreaming), affiliate leaderboard, product performance, video/livestream content, open/targeted campaigns, conversions, managed affiliates, open-campaign product enrollment and commission validation reports.
+
+### Required Shopee permissions
+
+In Shopee Open Platform > App Management > your live app > API Permission, enable the **Affiliate Marketing Solution Management** permission (AMS module 127). Ads API permission is also required for CPC and GMV Max reporting. Some GMS endpoints may additionally be restricted by seller eligibility. The dashboard records partial source failures instead of replacing missing data with zero.
+
+AMS reporting is not real-time. It uses Shopee's latest reporting date (AmsMarker) and its required Day/Week/Month/Last7d/Last30d period alignment. SocialMedia is Shopee's affiliate-attributed external social channel; it is not paid Meta/Google/TikTok spend. External paid media requires separate platform credentials and APIs. The Marketing page labels those sources as not connected rather than inventing data.
+
+CPC campaign totals, shop-level CPC totals, GMS totals and affiliate-attributed sales are distinct measures. Do not add overlapping Shopee attribution totals together as if they were separate orders or revenue.
