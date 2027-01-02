@@ -374,7 +374,7 @@ def ads_sync(days=30,start_date=None,end_date=None):
                         try: day=datetime.strptime(m.get("date",""),"%d-%m-%Y").date()
                         except ValueError: raise RuntimeError("Unexpected ads date format.")
                         if not (start<=day<=end): continue
-                        metrics={k:number(m.get(k)) for k in ("impression","clicks","expense","broad_gmv","broad_order","broad_order_amount","direct_gmv","direct_order")}
+                        metrics={k:clean_number(m.get(k)) for k in ("impression","clicks","expense","broad_gmv","broad_order","broad_order_amount","direct_gmv","direct_order","direct_order_amount","direct_item_sold","broad_item_sold","direct_conversions","broad_conversions","ctr","direct_roas","broad_roas","cost_per_conversion")}
                         rows[(cid,day.isoformat())]=(shop,cid,day.isoformat(),c.get("ad_name") or cid,c.get("ad_type") or "unknown",c.get("campaign_placement") or "unknown",json.dumps(metrics))
             time.sleep(.12)
         pos=stop+timedelta(days=1)
@@ -388,7 +388,7 @@ def shop_ads_sync(days=30,start_date=None,end_date=None):
     shop=ensure_token()["shop_id"]
     pos=first
     rows={}
-    keys=("impression","clicks","expense","broad_gmv","broad_order","direct_gmv","direct_order","direct_item_sold","broad_item_sold")
+    keys=("impression","clicks","expense","broad_gmv","broad_order","broad_order_amount","direct_gmv","direct_order","direct_order_amount","direct_item_sold","broad_item_sold","direct_conversions","broad_conversions","ctr","direct_roas","broad_roas","cost_per_conversion")
     while pos<=last:
         stop=min(last,pos+timedelta(days=27))
         request_start=pos if pos<stop else pos-timedelta(days=1)
@@ -441,7 +441,7 @@ def launch_sync(body):
                 print("SYNC_JOB stage: "+label,flush=True)
                 try:
                     out=fn(start_date=first.isoformat(),end_date=last.isoformat())
-                    result={"stage":label,"status":"ok","orders":out.get("orders"),"rows":out.get("rows")}
+                    result={"stage":label,"status":"partial" if out.get("errors") else "ok","orders":out.get("orders"),"rows":out.get("rows"),"counts":out.get("counts"),"message":"; ".join(x.get("error","") for x in out.get("errors",[])[:4]) if out.get("errors") else ""}
                 except Exception as e:
                     result={"stage":label,"status":"failed","message":str(e)[:240] if isinstance(e,(ValueError,RuntimeError)) else "Unexpected sync error. Retry this stage."}
                 print("SYNC_JOB result: "+json.dumps(result,ensure_ascii=True),flush=True)
