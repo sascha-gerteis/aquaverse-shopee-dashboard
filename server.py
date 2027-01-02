@@ -42,6 +42,8 @@ with db() as c:
     CREATE TABLE IF NOT EXISTS ads_shop_daily(shop INTEGER, day TEXT, metrics TEXT, PRIMARY KEY(shop,day));
     CREATE TABLE IF NOT EXISTS ads_campaign_info(shop INTEGER, campaign TEXT, info TEXT, PRIMARY KEY(shop,campaign));
     CREATE TABLE IF NOT EXISTS order_extra(shop INTEGER, sn TEXT, info TEXT, PRIMARY KEY(shop,sn));
+    CREATE TABLE IF NOT EXISTS gms_records(shop INTEGER, start TEXT, end TEXT, kind TEXT, entity_key TEXT, payload TEXT, PRIMARY KEY(shop,start,end,kind,entity_key));
+    CREATE TABLE IF NOT EXISTS ams_records(shop INTEGER, source TEXT, start TEXT, end TEXT, channel TEXT, order_type TEXT, entity_key TEXT, payload TEXT, PRIMARY KEY(shop,source,start,end,channel,order_type,entity_key));
     """)
 try: os.chmod(DB,0o600)
 except OSError: pass
@@ -424,7 +426,7 @@ def launch_sync(body):
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
     ensure_token()
     scope=body.get("scope","all")
-    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync)] if scope=="all" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync)]
+    stages=[("orders",sync),("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)] if scope=="all" else [("product_ads",ads_sync),("shop_ads",shop_ads_sync),("gms_ads",gms_sync),("affiliate_ams",ams_sync)]
     with JOB_LOCK:
         if SYNC_JOB and SYNC_JOB["status"]=="running": return dict(SYNC_JOB)
         job_id=secrets.token_hex(8)
@@ -451,6 +453,189 @@ def launch_sync(body):
     threading.Thread(target=run,daemon=True).start()
     return sync_job_status()
 
+def gms_sync(days=30,start_date=None,end_date=None):
+    first,last=period_bounds(days,start_date,end_date)
+    shop=ensure_token()["shop_id"]
+    rows=[]; errors=[]; campaign_id=None
+    pos=first
+    while pos<=last:
+        stop=min(last,pos+timedelta(days=89))
+        body={"start_date":pos.strftime("%d-%m-%Y"),"end_date":stop.strftime("%d-%m-%Y")}
+        try:
+            result=call("/api/v2/ads/get_gms_campaign_performance",body=body,shop=True).get("response",{})
+            campaign_id=result.get("campaign_id")
+            rows.append((shop,pos.isoformat(),stop.isoformat(),"campaign",str(campaign_id or "all"),json.dumps(result,ensure_ascii=False)))
+        except (RuntimeError,ValueError) as e: errors.append(str(e)[:220])
+        offset=0; has_more=True
+        while has_more and offset<10000:
+            try:
+                params={**body,"offset":offset,"limit":100}
+                if campaign_id is not None: params["campaign_id"]=campaign_id
+                result=call("/api/v2/ads/get_gms_item_performance",body=params,shop=True).get("response",{})
+                batch=result.get("result_list") or []
+                for item in batch:
+                    rows.append((shop,pos.isoformat(),stop.isoformat(),"item",str(item.get("item_id","")),json.dumps(item,ensure_ascii=False)))
+                has_more=bool(result.get("has_next_page")); offset+=len(batch)
+                if not batch: break
+                time.sleep(.08)
+            except (RuntimeError,ValueError) as e:
+                errors.append(str(e)[:220]); break
+        pos=stop+timedelta(days=1)
+    with db() as c:
+        c.execute("DELETE FROM gms_records WHERE shop=? AND start>=? AND end<=?",(shop,first.isoformat(),last.isoformat()))
+        c.executemany("INSERT OR REPLACE INTO gms_records VALUES (?,?,?,?,?,?)",rows)
+    info={"start":first.isoformat(),"end":last.isoformat(),"rows":len(rows),"errors":errors,"time":int(time.time())}
+    write("gms_sync:"+str(shop),info)
+    return {"rows":len(rows),"errors":errors,"start":first.isoformat(),"end":last.isoformat()}
+
+def ams_segments(first,last,latest):
+    end=min(last,latest)
+    if first>end: return []
+    if (end-first).days==6 and end==latest:
+        return [("Last7d",first,end)]
+    if (end-first).days==29 and end==latest:
+        return [("Last30d",first,end)]
+    out=[]; cur=first
+    while cur<=end:
+        month_end=(cur.replace(day=28)+timedelta(days=4)).replace(day=1)-timedelta(days=1)
+        if cur.day==1 and (month_end<=end or (cur.year==latest.year and cur.month==latest.month and end==latest)):
+            stop=min(month_end,end)
+            out.append(("Month",cur,stop)); cur=stop+timedelta(days=1); continue
+        if cur.weekday()==6 and cur+timedelta(days=6)<=end:
+            stop=cur+timedelta(days=6)
+            out.append(("Week",cur,stop)); cur=stop+timedelta(days=1); continue
+        out.append(("Day",cur,cur)); cur+=timedelta(days=1)
+    return out
+
+def ams_save(shop,source,start,end,channel,order_type,rows,key):
+    records=[]
+    for row in rows:
+        if not isinstance(row,dict): continue
+        entity=str(key(row) or "summary")
+        records.append((shop,source,start.isoformat(),end.isoformat(),channel,order_type,entity,json.dumps(row,ensure_ascii=False)))
+    if records:
+        with db() as c: c.executemany("INSERT OR REPLACE INTO ams_records VALUES (?,?,?,?,?,?,?,?)",records)
+    return len(records)
+
+def ams_response(path,params):
+    result=call(path,params,shop=True).get("response",{})
+    if not isinstance(result,dict): raise RuntimeError("Unexpected response from "+path)
+    return result
+
+def ams_pages(path,base,list_key,page_size=20,max_pages=100):
+    all_rows=[]; pages=0
+    while pages<max_pages:
+        q=dict(base); q.update(page_no=pages+1,page_size=page_size)
+        response=ams_response(path,q)
+        batch=response.get(list_key) or []
+        if not isinstance(batch,list): raise RuntimeError("Unexpected "+list_key+" response from "+path)
+        all_rows.extend(batch); pages+=1
+        if not response.get("has_more") or not batch: break
+        time.sleep(.05)
+    return all_rows,pages
+
+def ams_sync(days=30,start_date=None,end_date=None):
+    first,last=period_bounds(days,start_date,end_date)
+    shop=ensure_token()["shop_id"]
+    marker=ams_response("/api/v2/ams/get_performance_data_update_time",{"marker_type":"AmsMarker"})
+    raw_latest=str(marker.get("last_report_date") or "")
+    try:
+        latest=datetime.strptime(raw_latest,"%Y%m%d").date() if re.fullmatch(r"\d{8}",raw_latest) else date.fromisoformat(raw_latest[:10])
+    except ValueError: raise RuntimeError("Shopee AMS did not return a valid latest report date.")
+    effective_end=min(last,latest)
+    if first>effective_end: raise RuntimeError("Shopee AMS data is updated through "+latest.isoformat()+"; selected dates are not available yet.")
+    segments=ams_segments(first,effective_end,latest)
+    channels=("AllChannel","SocialMedia","ShopeeVideo","LiveStreaming")
+    order_types=("PlacedOrder","ConfirmedOrder")
+    counts={}; errors=[]
+    for period,start,end in segments:
+        base={"period_type":period,"start_date":start.strftime("%Y%m%d"),"end_date":end.strftime("%Y%m%d")}
+        for order_type in order_types:
+            for channel in channels:
+                try:
+                    r=ams_response("/api/v2/ams/get_shop_performance",{**base,"order_type":order_type,"channel":channel})
+                    counts["shop"] = counts.get("shop",0)+ams_save(shop,"shop",start,end,channel,order_type,[r],lambda x:"summary")
+                except (RuntimeError,ValueError) as e: errors.append({"source":"shop","channel":channel,"order_type":order_type,"period":period,"error":str(e)[:220]})
+                time.sleep(.04)
+        for order_type in order_types:
+            for channel in channels:
+                try:
+                    rows,pages=ams_pages("/api/v2/ams/get_product_performance",{**base,"order_type":order_type,"channel":channel},"list")
+                    counts["products"]=counts.get("products",0)+ams_save(shop,"products",start,end,channel,order_type,rows,lambda x:x.get("item_id"))
+                except (RuntimeError,ValueError) as e: errors.append({"source":"products","channel":channel,"order_type":order_type,"period":period,"error":str(e)[:220]})
+                time.sleep(.04)
+                try:
+                    rows,pages=ams_pages("/api/v2/ams/get_affiliate_performance",{**base,"order_type":order_type,"channel":channel},"list")
+                    counts["affiliates"]=counts.get("affiliates",0)+ams_save(shop,"affiliates",start,end,channel,order_type,rows,lambda x:x.get("affiliate_id"))
+                except (RuntimeError,ValueError) as e: errors.append({"source":"affiliates","channel":channel,"order_type":order_type,"period":period,"error":str(e)[:220]})
+                time.sleep(.04)
+        for order_type in order_types:
+            for channel in ("ShopeeVideo","LiveStreaming"):
+                try:
+                    rows,pages=ams_pages("/api/v2/ams/get_content_performance",{**base,"order_type":order_type,"channel":channel},"list")
+                    counts["content"]=counts.get("content",0)+ams_save(shop,"content",start,end,channel,order_type,rows,lambda x:x.get("content_id"))
+                except (RuntimeError,ValueError) as e: errors.append({"source":"content","channel":channel,"order_type":order_type,"period":period,"error":str(e)[:220]})
+                time.sleep(.04)
+        for source,path,list_key in [
+            ("campaign_metrics","/api/v2/ams/get_campaign_key_metrics_performance",None),
+            ("open_campaign","/api/v2/ams/get_open_campaign_performance","list"),
+            ("targeted_campaign","/api/v2/ams/get_targeted_campaign_performance","list")]:
+            try:
+                if list_key:
+                    rows,pages=ams_pages(path,base,list_key)
+                    key=lambda x:x.get("item_id") if source=="open_campaign" else x.get("campaign_id")
+                else:
+                    rows=[ams_response(path,base)]; key=lambda x:"summary"
+                counts[source]=counts.get(source,0)+ams_save(shop,source,start,end,"AllChannel","",rows,key)
+            except (RuntimeError,ValueError) as e: errors.append({"source":source,"period":period,"error":str(e)[:220]})
+            time.sleep(.05)
+    # Conversion report is order-level and is limited to 10,000 rows by Shopee pagination.
+    try:
+        start_ts=int(datetime.combine(first,datetime.min.time(),TH).timestamp())
+        end_ts=int(datetime.combine(effective_end+timedelta(days=1),datetime.min.time(),TH).timestamp())-1
+        rows=[]; page_no=1
+        while page_no<=20:
+            r=ams_response("/api/v2/ams/get_conversion_report",{"page_no":page_no,"page_size":500,"place_order_time_start":start_ts,"place_order_time_end":end_ts})
+            batch=r.get("list") or []
+            rows.extend(batch)
+            if not r.get("has_more") or not batch: break
+            page_no+=1; time.sleep(.08)
+        counts["conversions"]=ams_save(shop,"conversions",first,effective_end,"AllChannel","",rows,lambda x:str(x.get("order_sn",""))+":"+str(x.get("affiliate_id",""))+":"+str(x.get("item_id","")))
+        if page_no>=20: errors.append({"source":"conversions","error":"Shopee conversion report reached the 10,000-row API limit; narrow the date range to retrieve all rows."})
+    except (RuntimeError,ValueError) as e: errors.append({"source":"conversions","error":str(e)[:220]})
+    # Current affiliate and campaign setup, not performance totals.
+    for source,path,list_key,base in [
+        ("targeted_campaigns","/api/v2/ams/get_targeted_campaign_list","campaign_list",{"page_size":100}),
+        ("managed_affiliates","/api/v2/ams/get_managed_affiliate_list","affiliate_list",{"page_no":1,"page_size":100})]:
+        try:
+            rows=[]; page_no=1
+            while page_no<=20:
+                q=dict(base)
+                if "page_no" in base: q["page_no"]=page_no
+                elif source=="targeted_campaigns": q["page_no"]=page_no
+                r=ams_response(path,q); batch=r.get(list_key) or []
+                rows.extend(batch)
+                if len(batch)<int(q.get("page_size",100)): break
+                page_no+=1; time.sleep(.05)
+            counts[source]=ams_save(shop,source,latest,latest,"AllChannel","",rows,lambda x:x.get("campaign_id") or x.get("affiliate_id"))
+        except (RuntimeError,ValueError) as e: errors.append({"source":source,"error":str(e)[:220]})
+    try:
+        r=ams_response("/api/v2/ams/get_open_campaign_added_product",{"page_size":100})
+        rows=r.get("item_list") or []; cursor=r.get("cursor") or ""; pages=0
+        while cursor and pages<20:
+            r=ams_response("/api/v2/ams/get_open_campaign_added_product",{"page_size":100,"cursor":cursor})
+            rows.extend(r.get("item_list") or []); cursor=r.get("cursor") or ""; pages+=1
+        counts["open_products"]=ams_save(shop,"open_products",latest,latest,"AllChannel","",rows,lambda x:x.get("item_id"))
+    except (RuntimeError,ValueError) as e: errors.append({"source":"open_products","error":str(e)[:220]})
+    try:
+        r=ams_response("/api/v2/ams/get_validation_list",{})
+        rows=r.get("validation_list") or []
+        counts["validation"]=ams_save(shop,"validation",latest,latest,"AllChannel","",rows,lambda x:x.get("validation_id"))
+    except (RuntimeError,ValueError) as e: errors.append({"source":"validation","error":str(e)[:220]})
+    info={"start":first.isoformat(),"end":effective_end.isoformat(),"latest_data_date":latest.isoformat(),"segments":len(segments),"counts":counts,"errors":errors,"permission_status":"ok" if not any(x["source"]=="shop" for x in errors) else "partial"}
+    write("ams_sync:"+str(shop),info)
+    return {"rows":sum(counts.values()),"counts":counts,"errors":errors,"latest_data_date":latest.isoformat(),"start":first.isoformat(),"end":effective_end.isoformat()}
+
 def verify_shop():
     t=ensure_token()
     r=call("/api/v2/shop/get_shop_info",shop=True)
@@ -462,17 +647,19 @@ def verify_shop():
 def status():
     t=token(); shop=t["shop_id"] if t else None
     return {"mode":MODE,"hosted":CLOUD,"partner_check":dict(PARTNER_CHECK),"sync_job":sync_job_status(),"partner_id":CFG["partner_id"],"configured":bool(CFG["key"]),"connected":bool(t),"shop_id":shop,
-            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None}
+            "expires":t["expires"] if t else None,"sync":read("sync:"+str(shop)) if shop else None,"callback":CALLBACK,"shop_info":read("shop_info:"+str(shop)) if shop else None,"ads_sync":read("ads_sync:"+str(shop)) if shop else None,"shop_ads_sync":read("shop_ads_sync:"+str(shop)) if shop else None,"gms_sync":read("gms_sync:"+str(shop)) if shop else None,"ams_sync":read("ams_sync:"+str(shop)) if shop else None}
 def data():
     t=token()
     if not t: return {"orders":[],"ads":[]}
     with db() as c: rows=c.execute("SELECT * FROM orders WHERE shop=? ORDER BY created DESC",(t["shop_id"],)).fetchall()
     with db() as c: ads=c.execute("SELECT * FROM ads_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],)).fetchall()
     with db() as c:
+        gms=[dict(r,payload=json.loads(r["payload"])) for r in c.execute("SELECT * FROM gms_records WHERE shop=? ORDER BY start DESC",(t["shop_id"],))]
+        ams=[dict(r,payload=json.loads(r["payload"])) for r in c.execute("SELECT * FROM ams_records WHERE shop=? ORDER BY start DESC,source,channel,order_type",(t["shop_id"],))]
         extra={r["sn"]:json.loads(r["info"]) for r in c.execute("SELECT sn,info FROM order_extra WHERE shop=?",(t["shop_id"],))}
         meta={r["campaign"]:json.loads(r["info"]) for r in c.execute("SELECT campaign,info FROM ads_campaign_info WHERE shop=?",(t["shop_id"],))}
         shop_ads=[dict(r,metrics=json.loads(r["metrics"])) for r in c.execute("SELECT day,metrics FROM ads_shop_daily WHERE shop=? ORDER BY day DESC",(t["shop_id"],))]
-    return {"orders":[dict(row,items=json.loads(row["items"]),extra=extra.get(row["sn"],{})) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"]),info=meta.get(row["campaign"],{})) for row in ads],"shop_ads":shop_ads,"campaigns":meta}
+    return {"orders":[dict(row,items=json.loads(row["items"]),extra=extra.get(row["sn"],{})) for row in rows],"ads":[dict(row,metrics=json.loads(row["metrics"]),info=meta.get(row["campaign"],{})) for row in ads],"shop_ads":shop_ads,"campaigns":meta,"gms":gms,"ams":ams}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def allowed(self):
@@ -539,6 +726,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif p=="/api/finance": result=finance(body.get("limit",20))
                 elif p=="/api/ads": result=ads_sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/shop-ads": result=shop_ads_sync(body.get("days",30),body.get("start"),body.get("end"))
+                elif p=="/api/gms": result=gms_sync(body.get("days",30),body.get("start"),body.get("end"))
+                elif p=="/api/ams": result=ams_sync(body.get("days",30),body.get("start"),body.get("end"))
                 elif p=="/api/disconnect": save_token(None); PENDING.clear(); result=status()
                 else: return self.send(404,{"error":"Not found"})
             self.send(200,result)
