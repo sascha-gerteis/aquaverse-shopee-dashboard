@@ -640,6 +640,34 @@ def ams_sync(days=30,start_date=None,end_date=None):
             counts[source]=ams_save(shop,source,latest,latest,"AllChannel","",rows,lambda x:x.get("campaign_id") or x.get("affiliate_id"))
         except (RuntimeError,ValueError) as e: errors.append({"source":source,"error":str(e)[:220]})
     try:
+        r=ams_response("/api/v2/ams/get_recommended_affiliate_list",{"page_size":200})
+        rows=r.get("affiliate_list") or []
+        counts["recommended_affiliates"]=ams_save(shop,"recommended_affiliates",latest,latest,"AllChannel","",rows,lambda x:x.get("affiliate_id"))
+    except (RuntimeError,ValueError) as e: errors.append({"source":"recommended_affiliates","error":str(e)[:220]})
+    try:
+        r=ams_response("/api/v2/ams/get_auto_add_new_product_toggle_status",{})
+        counts["auto_add_settings"]=ams_save(shop,"auto_add_settings",latest,latest,"AllChannel","",[r],lambda x:"settings")
+    except (RuntimeError,ValueError) as e: errors.append({"source":"auto_add_settings","error":str(e)[:220]})
+    try:
+        r=ams_response("/api/v2/ams/get_shop_suggested_rate",{})
+        counts["suggested_rate"]=ams_save(shop,"suggested_rate",latest,latest,"AllChannel","",[r],lambda x:"settings")
+    except (RuntimeError,ValueError) as e: errors.append({"source":"suggested_rate","error":str(e)[:220]})
+    for reason in ("product_opportunities","optimize_increase_commission_rate","optimize_extend_promotion_period"):
+        try:
+            r=ams_response("/api/v2/ams/get_optimization_suggestion_product",{"page_no":1,"page_size":100,"rcmd_reason_filter":reason})
+            rows=r.get("item_list") or []
+            counts["optimization_"+reason]=ams_save(shop,"optimization_"+reason,latest,latest,"AllChannel","",rows,lambda x:x.get("item_id"))
+        except (RuntimeError,ValueError) as e: errors.append({"source":"optimization_"+reason,"error":str(e)[:180]})
+    for campaign in targeted[:50]:
+        campaign_id=campaign.get("campaign_id")
+        if not campaign_id: continue
+        try:
+            r=ams_response("/api/v2/ams/get_targeted_campaign_settings",{"campaign_id":campaign_id})
+            r["campaign_id"]=campaign_id
+            counts["targeted_settings"]=counts.get("targeted_settings",0)+ams_save(shop,"targeted_settings",latest,latest,"AllChannel","",[r],lambda x:x.get("campaign_id"))
+        except (RuntimeError,ValueError) as e: errors.append({"source":"targeted_settings","campaign_id":campaign_id,"error":str(e)[:160]})
+        time.sleep(.04)
+    try:
         r=ams_response("/api/v2/ams/get_open_campaign_added_product",{"page_size":100})
         rows=r.get("item_list") or []; cursor=r.get("cursor") or ""; pages=0
         while cursor and pages<20:
