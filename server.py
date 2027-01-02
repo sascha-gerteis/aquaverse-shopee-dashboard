@@ -631,6 +631,19 @@ def ams_sync(days=30,start_date=None,end_date=None):
         r=ams_response("/api/v2/ams/get_validation_list",{})
         rows=r.get("validation_list") or []
         counts["validation"]=ams_save(shop,"validation",latest,latest,"AllChannel","",rows,lambda x:x.get("validation_id"))
+        for bill in rows[:12]:
+            month=str(bill.get("validation_month") or "")
+            validation_id=bill.get("validation_id")
+            campaign_source=bill.get("campaign_source") or "ShopeeManagedSeller"
+            if not validation_id or not re.fullmatch(r"\d{6}",month): continue
+            try:
+                first_bill=date(int(month[:4]),int(month[4:]),1)
+                last_bill=(first_bill.replace(day=28)+timedelta(days=4)).replace(day=1)-timedelta(days=1)
+                q={"page_no":1,"page_size":500,"validation_id":validation_id,"validation_month":int(month),"campaign_source":campaign_source,"place_order_time_start":int(datetime.combine(first_bill,datetime.min.time(),TH).timestamp()),"place_order_time_end":int(datetime.combine(last_bill+timedelta(days=1),datetime.min.time(),TH).timestamp())-1}
+                result=ams_response("/api/v2/ams/get_validation_report",q)
+                detail=result.get("list") or []
+                counts["validation_report"]=counts.get("validation_report",0)+ams_save(shop,"validation_report",first_bill,last_bill,"AllChannel","",detail,lambda x:str(validation_id)+":"+str(x.get("order_sn",""))+":"+str(x.get("item_id","")))
+            except (RuntimeError,ValueError) as e: errors.append({"source":"validation_report","month":month,"error":str(e)[:180]})
     except (RuntimeError,ValueError) as e: errors.append({"source":"validation","error":str(e)[:220]})
     info={"start":first.isoformat(),"end":effective_end.isoformat(),"latest_data_date":latest.isoformat(),"segments":len(segments),"counts":counts,"errors":errors,"permission_status":"ok" if not any(x["source"]=="shop" for x in errors) else "partial"}
     write("ams_sync:"+str(shop),info)
